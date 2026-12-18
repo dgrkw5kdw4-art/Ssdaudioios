@@ -79,6 +79,13 @@ struct FolderBrowserView: View {
     @EnvironmentObject private var store: AudioPlayerStore
     var onAddPlaylist: (TrackItem) -> Void
 
+    @State private var searchText = ""
+    @State private var searchResults: [TrackItem] = []
+    @State private var searchTruncated = false
+    @State private var searchTask: Task<Void, Never>?
+
+    private let searchLimit = 200
+
     var body: some View {
         NavigationStack {
             List {
@@ -87,57 +94,197 @@ struct FolderBrowserView: View {
                         .font(.footnote)
                         .foregroundColor(.secondary)
                         .padding(.vertical, 24)
+                } else if isSearching {
+                    searchSection
                 } else {
-                    Section("폴더 구조") {
-                        ForEach(store.folderTree) { node in
-                            FolderNodeRow(node: node, onAddPlaylist: onAddPlaylist)
-                        }
-                    }
-                    Section("전체 곡 (\(store.tracks.count))") {
-                        ForEach(store.tracks) { track in
-                            TrackRowView(track: track, queue: store.tracks, onAddPlaylist: onAddPlaylist)
-                        }
-                    }
+                    browseSections
                 }
             }
+            .searchable(text: $searchText, placement: .navigationBarDrawer(displayMode: .always), prompt: "곡 제목·폴더 검색")
             .navigationTitle(store.connectedRootName ?? "폴더 탐색")
+            .onChange(of: searchText) { newValue in
+                scheduleSearch(newValue)
+            }
+            .onChange(of: store.tracks.count) { _ in
+                if isSearching {
+                    scheduleSearch(searchText)
+                }
+            }
+            .onDisappear {
+                searchTask?.cancel()
+            }
+        }
+    }
+
+    private var isSearching: Bool {
+        !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    @ViewBuilder
+    private var browseSections: some View {
+        Section {
+            HStack {
+                Label("\(store.tracks.count)곡", systemImage: "music.note.list")
+                Spacer()
+                Text("대분류 \(store.folderTree.count)개")
+            }
+            .font(.caption)
+            .foregroundColor(.secondary)
+        }
+
+        Section("폴더 구조") {
+            if store.folderTree.isEmpty {
+                Text("하위 폴더가 없습니다.")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            } else {
+                ForEach(store.folderTree) { node in
+                    FolderNodeRow(node: node, onAddPlaylist: onAddPlaylist)
+                }
+            }
+        }
+
+        let rootTracks = store.rootTracks
+        if !rootTracks.isEmpty {
+            Section("루트 직속 곡 (\(rootTracks.count))") {
+                ForEach(rootTracks) { track in
+                    TrackRowView(track: track, queue: rootTracks, onAddPlaylist: onAddPlaylist)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var searchSection: some View {
+        Section {
+            if searchResults.isEmpty {
+                Text("'\(searchText)' 검색 결과가 없습니다.")
+                    .font(.footnote)
+                    .foregroundColor(.secondary)
+                    .padding(.vertical, 12)
+            } else {
+                ForEach(searchResults) { track in
+                    TrackRowView(track: track, queue: searchResults, onAddPlaylist: onAddPlaylist)
+                }
+            }
+        } header: {
+            Text("검색 결과 (\(searchResults.count)곡)")
+        } footer: {
+            if searchTruncated {
+                Text("상위 \(searchLimit)곡만 표시합니다. 검색어를 더 입력해 결과를 좁혀보세요.")
+            }
+        }
+    }
+
+    private func scheduleSearch(_ text: String) {
+        searchTask?.cancel()
+        let query = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else {
+            searchResults = []
+            searchTruncated = false
+            return
+        }
+        let snapshot = store.tracks
+        let limit = searchLimit
+        searchTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            guard !Task.isCancelled else { return }
+
+            let outcome = await Task.detached(priority: .userInitiated) { () -> ([TrackItem], Bool) in
+                var matches: [TrackItem] = []
+                matches.reserveCapacity(64)
+                var truncated = false
+                for track in snapshot {
+                    if track.title.localizedStandardContains(query)
+                        || track.folderPath.localizedStandardContains(query)
+                        || track.name.localizedStandardContains(query) {
+                        if matches.count >= limit {
+                            truncated = true
+                            break
+                        }
+                        matches.append(track)
+                    }
+                }
+                return (matches, truncated)
+            }.value
+
+            guard !Task.isCancelled else { return }
+            searchResults = outcome.0
+            searchTruncated = outcome.1
         }
     }
 }
 
 struct FolderNodeRow: View {
-    @EnvironmentObject private var store: AudioPlayerStore
     let node: FolderNode
     var onAddPlaylist: (TrackItem) -> Void
 
     var body: some View {
         NavigationLink {
-            let folderTracks = store.tracks.filter {
-                $0.folderPath == node.path || $0.folderPath.hasPrefix(node.path + "/")
-            }
-            List {
-                if !node.children.isEmpty {
-                    Section("하위 폴더") {
-                        ForEach(node.children) { child in
-                            FolderNodeRow(node: child, onAddPlaylist: onAddPlaylist)
-                        }
-                    }
-                }
-                Section("곡 (\(folderTracks.count))") {
-                    ForEach(folderTracks) { track in
-                        TrackRowView(track: track, queue: folderTracks, onAddPlaylist: onAddPlaylist)
-                    }
-                }
-            }
-            .navigationTitle(node.name)
+            FolderDetailView(node: node, onAddPlaylist: onAddPlaylist)
         } label: {
-            HStack {
+            HStack(spacing: 8) {
                 Image(systemName: "folder.fill").foregroundColor(.yellow)
-                Text(node.name)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(node.name)
+                        .lineLimit(1)
+                    if !node.children.isEmpty {
+                        Text("직속 \(node.directTrackCount)곡 · 하위 포함 \(node.trackCount)곡")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                            .lineLimit(1)
+                    }
+                }
                 Spacer()
-                Text("\(node.trackCount)").font(.caption).foregroundColor(.secondary)
+                Text("\(node.trackCount)곡")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
             }
         }
+    }
+}
+
+struct FolderDetailView: View {
+    @EnvironmentObject private var store: AudioPlayerStore
+    let node: FolderNode
+    var onAddPlaylist: (TrackItem) -> Void
+
+    var body: some View {
+        let directTracks = store.tracks(inFolder: node.path)
+        List {
+            Section {
+                HStack {
+                    Label("직속 \(directTracks.count)곡", systemImage: "music.note")
+                    Spacer()
+                    Text("하위 포함 \(node.trackCount)곡")
+                }
+                .font(.caption)
+                .foregroundColor(.secondary)
+            }
+
+            if !node.children.isEmpty {
+                Section("하위 폴더 (\(node.children.count))") {
+                    ForEach(node.children) { child in
+                        FolderNodeRow(node: child, onAddPlaylist: onAddPlaylist)
+                    }
+                }
+            }
+
+            Section("곡 (\(directTracks.count))") {
+                if directTracks.isEmpty {
+                    Text("이 폴더에 직접 들어 있는 곡이 없습니다.")
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
+                        .padding(.vertical, 8)
+                } else {
+                    ForEach(directTracks) { track in
+                        TrackRowView(track: track, queue: directTracks, onAddPlaylist: onAddPlaylist)
+                    }
+                }
+            }
+        }
+        .navigationTitle(node.name)
+        .navigationBarTitleDisplayMode(.inline)
     }
 }
 
@@ -273,7 +420,7 @@ struct LibraryView: View {
         NavigationStack {
             List {
                 Section("즐겨찾기") {
-                    let favTracks = store.tracks.filter { store.favorites.contains($0.id) }
+                    let favTracks = store.favoriteTracks
                     if favTracks.isEmpty {
                         Text("하트를 눌러 즐겨찾기에 추가하세요.").font(.caption).foregroundColor(.secondary)
                     } else {
@@ -286,7 +433,7 @@ struct LibraryView: View {
                 Section {
                     ForEach(store.playlists) { pl in
                         NavigationLink {
-                            let plTracks = pl.trackIds.compactMap { id in store.tracks.first { $0.id == id } }
+                            let plTracks = store.tracks(forIds: pl.trackIds)
                             List {
                                 ForEach(plTracks) { track in
                                     TrackRowView(track: track, queue: plTracks, onAddPlaylist: onAddPlaylist)

@@ -3,6 +3,73 @@ import AVFoundation
 import MediaPlayer
 import Combine
 
+/// 루트 바로 아래에 있는 곡들의 folderPath 표기
+private let ssdRootFolderPath = "루트"
+
+/// 폴더 트리를 O(N)에 가깝게 만들기 위한 참조 기반 빌더.
+/// 고유 폴더 경로마다 한 번만 노드를 만들고, 직속 곡 수를 상위 노드로 누적한다.
+private final class FolderTreeBuilder {
+    final class Node {
+        let name: String
+        let path: String
+        var totalCount: Int = 0
+        var directCount: Int = 0
+        var children: [String: Node] = [:]
+
+        init(name: String, path: String) {
+            self.name = name
+            self.path = path
+        }
+    }
+
+    private let root = Node(name: "", path: "")
+
+    func addFolder(path: String, directCount: Int) {
+        let parts = path.split(separator: "/").map(String.init)
+        guard !parts.isEmpty else { return }
+
+        var node = root
+        var builtPath = ""
+        var chain: [Node] = []
+        chain.reserveCapacity(parts.count)
+
+        for part in parts {
+            builtPath = builtPath.isEmpty ? part : builtPath + "/" + part
+            if let existing = node.children[builtPath] {
+                node = existing
+            } else {
+                let child = Node(name: part, path: builtPath)
+                node.children[builtPath] = child
+                node = child
+            }
+            chain.append(node)
+        }
+
+        node.directCount += directCount
+        for n in chain {
+            n.totalCount += directCount
+        }
+    }
+
+    func build() -> [FolderNode] {
+        return Self.convert(root.children.values)
+    }
+
+    private static func convert(_ nodes: Dictionary<String, Node>.Values) -> [FolderNode] {
+        let sorted = nodes.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        return sorted.map { node in
+            FolderNode(
+                id: node.path,
+                name: node.name,
+                path: node.path,
+                trackCount: node.totalCount,
+                directTrackCount: node.directCount,
+                children: convert(node.children.values)
+            )
+        }
+    }
+}
+
 @MainActor
 final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate {
     @Published var tracks: [TrackItem] = []
@@ -25,17 +92,45 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
 
     enum RepeatMode { case off, all, one }
 
+    // O(1) 조회용 인덱스 (tracks / folderTree 갱신과 함께 재구성)
+    private(set) var tracksById: [String: TrackItem] = [:]
+    private(set) var tracksByFolder: [String: [TrackItem]] = [:]
+
     private let supportedAudioExts: Set<String> = ["mp3", "m4a", "wav", "flac", "alac", "aac", "aiff", "caf"]
     private let libraryStorageKey = "ssd_audio_saved_library_v1"
     private let bookmarkManager = BookmarkManager()
     private var audioPlayer: AVAudioPlayer?
     private var timer: Timer?
     private var queue: [String] = []
+    private var queueIndexById: [String: Int] = [:]
+    private var connectedRootPath: String?
+    private var scanGeneration: Int = 0
 
     override init() {
         super.init()
         loadSavedLibrary()
         setupRemoteCommands()
+    }
+
+    // MARK: - Index Lookups (O(1))
+    func tracks(inFolder folderPath: String) -> [TrackItem] {
+        tracksByFolder[folderPath] ?? []
+    }
+
+    func track(id: String) -> TrackItem? {
+        tracksById[id]
+    }
+
+    func tracks(forIds ids: [String]) -> [TrackItem] {
+        ids.compactMap { tracksById[$0] }
+    }
+
+    var favoriteTracks: [TrackItem] {
+        favorites.compactMap { tracksById[$0] }
+    }
+
+    var rootTracks: [TrackItem] {
+        tracksByFolder[ssdRootFolderPath] ?? []
     }
 
     // MARK: - Bookmark Auto-Reconnect
@@ -73,55 +168,157 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
         }
         connectedRootName = url.lastPathComponent
         isScanning = true
-        statusMessage = "\(url.lastPathComponent) 스캔 중..."
+        statusMessage = "\(url.lastPathComponent) 연결 중..."
 
-        Task.detached(priority: .userInitiated) { [supportedAudioExts] in
-            let scanned = Self.scanFolder(rootURL: url, audioExts: supportedAudioExts)
-            let tree = Self.buildFolderTree(from: scanned)
-            await MainActor.run {
-                self.tracks = scanned
-                self.folderTree = tree
-                self.queue = scanned.map { $0.id }
+        let audioExts = supportedAudioExts
+        let rootPath = url.path
+        if let previous = connectedRootPath, previous != rootPath {
+            // 다른 SSD/폴더로 바뀐 경우 이전 라이브러리 기반 큐 초기화
+            setQueue([])
+        }
+        connectedRootPath = rootPath
+
+        scanGeneration += 1
+        let generation = scanGeneration
+
+        Task.detached(priority: .userInitiated) { [weak self] in
+            // 1) 캐시가 있으면 즉시 목록·폴더 트리 복원 → 바로 재생 가능
+            if let cache = Self.loadIndexCache(rootURL: url), !cache.tracks.isEmpty {
+                let restored = cache.tracks.map { $0.toTrackItem(rootURL: url) }
+                let restoredByFolder = Self.groupTracksByFolder(restored)
+                let restoredTree = Self.buildFolderTree(tracksByFolder: restoredByFolder)
+                await MainActor.run { [weak self] in
+                    guard let self, self.scanGeneration == generation else { return }
+                    self.applyTracks(restored, byFolder: restoredByFolder, tree: restoredTree)
+                    self.statusMessage = "\(url.lastPathComponent) 캐시 복원 \(restored.count)곡 · SSD 새로고침 중..."
+                }
+            }
+
+            // 2) 백그라운드 전체 스캔 (0.5초 간격으로 발견 곡 수 표시)
+            guard let scanned = Self.scanFolder(rootURL: url, audioExts: audioExts, progress: { count in
+                Task { @MainActor [weak self] in
+                    guard let self, self.scanGeneration == generation, self.isScanning else { return }
+                    self.statusMessage = "\(url.lastPathComponent) 스캔 중... \(count)곡 발견"
+                }
+            }) else {
+                await MainActor.run { [weak self] in
+                    guard let self, self.scanGeneration == generation else { return }
+                    self.isScanning = false
+                    self.statusMessage = "\(url.lastPathComponent) 스캔 실패 · 폴더 접근을 확인해 주세요."
+                }
+                return
+            }
+
+            let byFolder = Self.groupTracksByFolder(scanned)
+            let tree = Self.buildFolderTree(tracksByFolder: byFolder)
+            let cachedTracks = scanned.map { CachedTrack(track: $0, rootPath: rootPath) }
+            let lrcCount = scanned.reduce(0) { $0 + ($1.lrcURL != nil ? 1 : 0) }
+
+            await MainActor.run { [weak self] in
+                guard let self, self.scanGeneration == generation else { return }
+                self.applyTracks(scanned, byFolder: byFolder, tree: tree)
                 self.isScanning = false
-                let lrcCount = scanned.filter { $0.lrcURL != nil }.count
                 self.statusMessage = "\(url.lastPathComponent) 자동 연결됨 · \(scanned.count)곡 (LRC \(lrcCount)개)"
             }
+
+            // 3) 다음 실행을 위한 로컬 인덱스 캐시 저장 (백그라운드)
+            Self.saveIndexCache(cachedTracks, rootPath: rootPath, rootName: url.lastPathComponent)
         }
     }
 
-    nonisolated private static func scanFolder(rootURL: URL, audioExts: Set<String>) -> [TrackItem] {
+    private func applyTracks(_ newTracks: [TrackItem], byFolder: [String: [TrackItem]], tree: [FolderNode]) {
+        var index: [String: TrackItem] = [:]
+        index.reserveCapacity(newTracks.count)
+        for track in newTracks {
+            index[track.id] = track
+        }
+        tracksById = index
+        tracksByFolder = byFolder
+        folderTree = tree
+        tracks = newTracks
+        updateQueueForLibraryChange()
+    }
+
+    private func updateQueueForLibraryChange() {
+        if currentTrack == nil || queue.isEmpty {
+            setQueue(tracks.map { $0.id })
+        } else {
+            // 사용자가 폴더/검색 결과 큐로 재생 중이면 유효한 항목만 유지
+            let valid = queue.filter { tracksById[$0] != nil }
+            setQueue(valid.isEmpty ? tracks.map { $0.id } : valid)
+        }
+    }
+
+    private func setQueue(_ ids: [String]) {
+        queue = ids
+        var map: [String: Int] = [:]
+        map.reserveCapacity(ids.count)
+        for (i, id) in ids.enumerated() {
+            map[id] = i
+        }
+        queueIndexById = map
+    }
+
+    // MARK: - Scanning & Indexing
+    nonisolated private static func relativePath(of url: URL, rootPath: String) -> String {
+        var rel = url.path
+        if rel.hasPrefix(rootPath) {
+            rel = String(rel.dropFirst(rootPath.count))
+        } else {
+            rel = rel.replacingOccurrences(of: rootPath, with: "")
+        }
+        while rel.hasPrefix("/") {
+            rel.removeFirst()
+        }
+        return rel
+    }
+
+    nonisolated private static func scanFolder(
+        rootURL: URL,
+        audioExts: Set<String>,
+        progress: ((Int) -> Void)? = nil
+    ) -> [TrackItem]? {
         let fm = FileManager.default
         guard let enumerator = fm.enumerator(
             at: rootURL,
             includingPropertiesForKeys: [.isRegularFileKey],
             options: [.skipsHiddenFiles]
-        ) else { return [] }
+        ) else { return nil }
 
         var audioURLs: [URL] = []
         var lrcByDirAndBase: [String: URL] = [:]
         var lrcByBase: [String: URL] = [:]
         let rootPath = rootURL.path
 
+        var lastReport = Date.distantPast
         for case let fileURL as URL in enumerator {
             let ext = fileURL.pathExtension.lowercased()
-            let rel = fileURL.path.replacingOccurrences(of: rootPath, with: "").trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-            let dir = (rel as NSString).deletingLastPathComponent
-            let base = fileURL.deletingPathExtension().lastPathComponent.trimmingCharacters(in: .whitespaces).lowercased()
 
             if audioExts.contains(ext) {
                 audioURLs.append(fileURL)
+                if let progress {
+                    let now = Date()
+                    if now.timeIntervalSince(lastReport) >= 0.5 {
+                        lastReport = now
+                        progress(audioURLs.count)
+                    }
+                }
             } else if ext == "lrc" {
+                let rel = relativePath(of: fileURL, rootPath: rootPath)
+                let dir = (rel as NSString).deletingLastPathComponent
+                let base = fileURL.deletingPathExtension().lastPathComponent.trimmingCharacters(in: .whitespaces).lowercased()
                 lrcByDirAndBase["\(dir)::\(base)"] = fileURL
                 if lrcByBase[base] == nil {
                     lrcByBase[base] = fileURL
                 }
             }
         }
+        progress?(audioURLs.count)
 
         let items: [TrackItem] = audioURLs.map { url in
-            let rel = url.path.replacingOccurrences(of: rootPath, with: "").trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            let rel = relativePath(of: url, rootPath: rootPath)
             let dir = (rel as NSString).deletingLastPathComponent
-            let folderPath = dir.isEmpty ? "루트" : dir
+            let folderPath = dir.isEmpty ? ssdRootFolderPath : dir
             let base = url.deletingPathExtension().lastPathComponent.trimmingCharacters(in: .whitespaces).lowercased()
             let matchedLrc = lrcByDirAndBase["\(dir)::\(base)"] ?? lrcByBase[base]
 
@@ -145,38 +342,62 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
         }
     }
 
-    nonisolated private static func buildFolderTree(from tracks: [TrackItem]) -> [FolderNode] {
-        var rootMap: [String: FolderNode] = [:]
-
-        func insert(parts: [String], fullPath: String, into nodes: inout [String: FolderNode]) {
-            guard let head = parts.first else { return }
-            let nextPath = fullPath.isEmpty ? head : "\(fullPath)/\(head)"
-            var node = nodes[head] ?? FolderNode(id: nextPath, name: head, path: nextPath, trackCount: 0, children: [])
-            node.trackCount += 1
-
-            if parts.count > 1 {
-                var childDict = Dictionary(uniqueKeysWithValues: node.children.map { ($0.name, $0) })
-                insert(parts: Array(parts.dropFirst()), fullPath: nextPath, into: &childDict)
-                node.children = childDict.values.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
-            }
-            nodes[head] = node
+    nonisolated private static func groupTracksByFolder(_ tracks: [TrackItem]) -> [String: [TrackItem]] {
+        var dict: [String: [TrackItem]] = [:]
+        dict.reserveCapacity(256)
+        for track in tracks {
+            dict[track.folderPath, default: []].append(track)
         }
+        return dict
+    }
 
-        for t in tracks {
-            let parts = t.folderPath.split(separator: "/").map(String.init)
-            insert(parts: parts, fullPath: "", into: &rootMap)
+    nonisolated private static func buildFolderTree(tracksByFolder: [String: [TrackItem]]) -> [FolderNode] {
+        let builder = FolderTreeBuilder()
+        for (folderPath, items) in tracksByFolder {
+            // 루트 직속 곡은 별도 섹션에서 보여주므로 합성 폴더 노드는 만들지 않는다.
+            if folderPath == ssdRootFolderPath { continue }
+            builder.addFolder(path: folderPath, directCount: items.count)
         }
+        return builder.build()
+    }
 
-        return rootMap.values.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    // MARK: - Local Index Cache (Application Support JSON)
+    nonisolated private static func indexCacheURL() -> URL? {
+        let fm = FileManager.default
+        guard let base = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
+            return nil
+        }
+        let dir = base.appendingPathComponent("SSDAudioIndex", isDirectory: true)
+        if !fm.fileExists(atPath: dir.path) {
+            try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        return dir.appendingPathComponent("library_index_v1.json")
+    }
+
+    nonisolated private static func loadIndexCache(rootURL: URL) -> LibraryIndexCache? {
+        guard let url = indexCacheURL(), let data = try? Data(contentsOf: url) else { return nil }
+        guard let cache = try? JSONDecoder().decode(LibraryIndexCache.self, from: data) else { return nil }
+        let standardized = rootURL.standardizedFileURL.path
+        if cache.rootPath == standardized || cache.rootPath == rootURL.path || cache.rootName == rootURL.lastPathComponent {
+            return cache
+        }
+        return nil
+    }
+
+    nonisolated private static func saveIndexCache(_ tracks: [CachedTrack], rootPath: String, rootName: String) {
+        guard let url = indexCacheURL() else { return }
+        let payload = LibraryIndexCache(rootPath: rootPath, rootName: rootName, savedAt: Date(), tracks: tracks)
+        guard let data = try? JSONEncoder().encode(payload) else { return }
+        try? data.write(to: url, options: [.atomic])
     }
 
     // MARK: - Playback
     func play(track: TrackItem, customQueue: [TrackItem]? = nil) {
         if let q = customQueue {
-            queue = q.map { $0.id }
+            setQueue(q.map { $0.id })
         }
-        var playable = track
-        if let lrcURL = track.lrcURL, track.lrcLines.isEmpty {
+        var playable = tracksById[track.id] ?? track
+        if let lrcURL = playable.lrcURL, playable.lrcLines.isEmpty {
             playable.lrcLines = LrcParser.parse(url: lrcURL)
         }
 
@@ -230,15 +451,17 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
     func playNext(autoEnded: Bool = false) {
         guard !queue.isEmpty else { return }
         if shuffle, queue.count > 1, let cur = currentTrack?.id {
-            let candidates = queue.filter { $0 != cur }
-            if let nextId = candidates.randomElement(),
-               let item = tracks.first(where: { $0.id == nextId }) {
+            var idx = Int.random(in: 0..<queue.count)
+            if queue[idx] == cur {
+                idx = (idx + 1) % queue.count
+            }
+            if let item = tracksById[queue[idx]] {
                 play(track: item)
                 return
             }
         }
-        guard let cur = currentTrack?.id, let idx = queue.firstIndex(of: cur) else {
-            if let first = tracks.first(where: { $0.id == queue[0] }) { play(track: first) }
+        guard let cur = currentTrack?.id, let idx = queueIndexById[cur] else {
+            if let first = tracksById[queue[0]] { play(track: first) }
             return
         }
         if idx + 1 >= queue.count {
@@ -247,8 +470,8 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
                 seek(to: 0)
                 return
             }
-            if let first = tracks.first(where: { $0.id == queue[0] }) { play(track: first) }
-        } else if let next = tracks.first(where: { $0.id == queue[idx + 1] }) {
+            if let first = tracksById[queue[0]] { play(track: first) }
+        } else if let next = tracksById[queue[idx + 1]] {
             play(track: next)
         }
     }
@@ -258,9 +481,9 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
             seek(to: 0)
             return
         }
-        guard !queue.isEmpty, let cur = currentTrack?.id, let idx = queue.firstIndex(of: cur) else { return }
+        guard !queue.isEmpty, let cur = currentTrack?.id, let idx = queueIndexById[cur] else { return }
         let prevIdx = idx <= 0 ? queue.count - 1 : idx - 1
-        if let prev = tracks.first(where: { $0.id == queue[prevIdx] }) {
+        if let prev = tracksById[queue[prevIdx]] {
             play(track: prev)
         }
     }

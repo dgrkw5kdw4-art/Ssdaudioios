@@ -15,7 +15,8 @@ struct FolderNode: Identifiable {
     let id: String              // folderPath
     let name: String
     let path: String
-    var trackCount: Int
+    var trackCount: Int         // 하위 폴더 포함 총 곡 수
+    var directTrackCount: Int = 0   // 이 폴더에 직접 들어 있는 곡 수
     var children: [FolderNode]
 }
 
@@ -35,4 +36,61 @@ struct SavedLibraryData: Codable {
     var favorites: [String] = []
     var playlists: [Playlist] = []
     var lrcOffsets: [String: Double] = [:]
+}
+
+// MARK: - 로컬 인덱스 캐시 (Application Support JSON)
+// 대용량 라이브러리에서 재실행 시 즉시 목록을 복원하기 위해 가벼운 메타데이터만 저장한다.
+// fileURL / lrcURL 은 저장된 루트 URL과 상대 경로(id, lrcRelPath)로 다시 만든다.
+
+struct CachedTrack: Codable {
+    let id: String
+    let name: String
+    let title: String
+    let folderPath: String
+    let ext: String
+    let lrcRelPath: String?
+
+    init(track: TrackItem, rootPath: String) {
+        self.id = track.id
+        self.name = track.name
+        self.title = track.title
+        self.folderPath = track.folderPath
+        self.ext = track.ext
+        if let lrcURL = track.lrcURL {
+            let prefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
+            if lrcURL.path.hasPrefix(prefix) {
+                self.lrcRelPath = String(lrcURL.path.dropFirst(prefix.count))
+            } else {
+                self.lrcRelPath = nil
+            }
+        } else {
+            self.lrcRelPath = nil
+        }
+    }
+
+    func toTrackItem(rootURL: URL) -> TrackItem {
+        let rootPath = rootURL.path
+        let fileURL = URL(fileURLWithPath: (rootPath as NSString).appendingPathComponent(id))
+        let lrcURL: URL? = lrcRelPath.map {
+            URL(fileURLWithPath: (rootPath as NSString).appendingPathComponent($0))
+        }
+        return TrackItem(
+            id: id,
+            fileURL: fileURL,
+            name: name,
+            title: title,
+            folderPath: folderPath,
+            ext: ext,
+            lrcURL: lrcURL,
+            lrcLines: []
+        )
+    }
+}
+
+struct LibraryIndexCache: Codable {
+    var version: Int = 1
+    var rootPath: String
+    var rootName: String
+    var savedAt: Date
+    var tracks: [CachedTrack]
 }
