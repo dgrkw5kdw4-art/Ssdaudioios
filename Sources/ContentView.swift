@@ -148,6 +148,10 @@ struct FolderBrowserView: View {
             }
             .font(.caption)
             .foregroundColor(.secondary)
+
+            if !store.tracks.isEmpty {
+                PlayShuffleButtons(tracks: store.tracks)
+            }
         }
 
         Section("폴더 구조") {
@@ -209,21 +213,7 @@ struct FolderBrowserView: View {
             guard !Task.isCancelled else { return }
 
             let outcome = await Task.detached(priority: .userInitiated) { () -> ([TrackItem], Bool) in
-                var matches: [TrackItem] = []
-                matches.reserveCapacity(64)
-                var truncated = false
-                for track in snapshot {
-                    if track.title.localizedStandardContains(query)
-                        || track.folderPath.localizedStandardContains(query)
-                        || track.name.localizedStandardContains(query) {
-                        if matches.count >= limit {
-                            truncated = true
-                            break
-                        }
-                        matches.append(track)
-                    }
-                }
-                return (matches, truncated)
+                AudioPlayerStore.searchTracks(in: snapshot, query: query, limit: limit)
             }.value
 
             guard !Task.isCancelled else { return }
@@ -269,6 +259,7 @@ struct FolderDetailView: View {
 
     var body: some View {
         let directTracks = store.tracks(inFolder: node.path)
+        let allTracks = store.tracksIncludingSubfolders(inFolder: node.path)
         List {
             Section {
                 HStack {
@@ -278,6 +269,10 @@ struct FolderDetailView: View {
                 }
                 .font(.caption)
                 .foregroundColor(.secondary)
+
+                if !allTracks.isEmpty {
+                    PlayShuffleButtons(tracks: allTracks)
+                }
             }
 
             if !node.children.isEmpty {
@@ -442,6 +437,7 @@ struct LibraryView: View {
                     if favTracks.isEmpty {
                         Text("하트를 눌러 즐겨찾기에 추가하세요.").font(.caption).foregroundColor(.secondary)
                     } else {
+                        PlayShuffleButtons(tracks: favTracks)
                         ForEach(favTracks) { track in
                             TrackRowView(track: track, queue: favTracks, onAddPlaylist: onAddPlaylist)
                         }
@@ -451,13 +447,7 @@ struct LibraryView: View {
                 Section {
                     ForEach(store.playlists) { pl in
                         NavigationLink {
-                            let plTracks = store.tracks(forIds: pl.trackIds)
-                            List {
-                                ForEach(plTracks) { track in
-                                    TrackRowView(track: track, queue: plTracks, onAddPlaylist: onAddPlaylist)
-                                }
-                            }
-                            .navigationTitle(pl.name)
+                            PlaylistDetailView(playlistId: pl.id, onAddPlaylist: onAddPlaylist)
                         } label: {
                             HStack {
                                 Text(pl.name)
@@ -484,23 +474,142 @@ struct LibraryView: View {
     }
 }
 
+struct PlayShuffleButtons: View {
+    @EnvironmentObject private var store: AudioPlayerStore
+    let tracks: [TrackItem]
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Button {
+                store.playAll(tracks)
+            } label: {
+                Label("전체 재생", systemImage: "play.fill")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(tracks.isEmpty)
+
+            Button {
+                store.shufflePlay(tracks)
+            } label: {
+                Label("셔플 재생", systemImage: "shuffle")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.bordered)
+            .disabled(tracks.isEmpty)
+        }
+        .font(.footnote.weight(.semibold))
+        .padding(.vertical, 2)
+    }
+}
+
+struct PlaylistDetailView: View {
+    @EnvironmentObject private var store: AudioPlayerStore
+    let playlistId: String
+    var onAddPlaylist: (TrackItem) -> Void
+
+    @State private var showRenameAlert = false
+    @State private var renameText = ""
+
+    private var playlist: Playlist? {
+        store.playlists.first { $0.id == playlistId }
+    }
+
+    var body: some View {
+        let tracks = playlist.map { store.tracks(forIds: $0.trackIds) } ?? []
+        List {
+            Section {
+                PlayShuffleButtons(tracks: tracks)
+            }
+
+            Section("곡 (\(tracks.count))") {
+                if tracks.isEmpty {
+                    Text("곡 오른쪽 + 버튼으로 이 플레이리스트에 곡을 담아 보세요.")
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
+                } else {
+                    ForEach(tracks) { track in
+                        TrackRowView(track: track, queue: tracks, onAddPlaylist: onAddPlaylist)
+                    }
+                    .onDelete { offsets in
+                        store.removeTrack(atOffsets: offsets, inPlaylist: playlistId)
+                    }
+                    .onMove { source, destination in
+                        store.moveTrack(fromOffsets: source, toOffset: destination, inPlaylist: playlistId)
+                    }
+                }
+            }
+        }
+        .navigationTitle(playlist?.name ?? "플레이리스트")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItemGroup(placement: .navigationBarTrailing) {
+                Button {
+                    renameText = playlist?.name ?? ""
+                    showRenameAlert = true
+                } label: {
+                    Image(systemName: "pencil")
+                }
+                .accessibilityLabel("플레이리스트 이름 변경")
+
+                EditButton()
+            }
+        }
+        .alert("플레이리스트 이름 변경", isPresented: $showRenameAlert) {
+            TextField("이름 입력", text: $renameText)
+            Button("취소", role: .cancel) {}
+            Button("변경") {
+                store.renamePlaylist(playlistId, to: renameText)
+            }
+        }
+    }
+}
+
 struct AddToPlaylistSheet: View {
     @EnvironmentObject private var store: AudioPlayerStore
     @Environment(\.dismiss) private var dismiss
     let track: TrackItem
+    @State private var newPlaylistName = ""
+
+    private var trimmedNewName: String {
+        newPlaylistName.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
 
     var body: some View {
         NavigationStack {
-            List(store.playlists) { pl in
-                let exists = pl.trackIds.contains(track.id)
-                Button {
-                    store.toggleTrack(track.id, inPlaylist: pl.id)
-                } label: {
-                    HStack {
-                        Text(pl.name).foregroundColor(.primary)
-                        Spacer()
-                        Image(systemName: exists ? "checkmark.circle.fill" : "circle")
-                            .foregroundColor(exists ? .indigo : .secondary)
+            List {
+                Section("새 플레이리스트 만들기") {
+                    HStack(spacing: 8) {
+                        TextField("플레이리스트 이름", text: $newPlaylistName)
+                            .textInputAutocapitalization(.never)
+                            .submitLabel(.done)
+                            .onSubmit(createPlaylistAndAddTrack)
+                        Button(action: createPlaylistAndAddTrack) {
+                            Label("만들기", systemImage: "plus.circle.fill")
+                        }
+                        .disabled(trimmedNewName.isEmpty)
+                    }
+                }
+
+                Section("플레이리스트") {
+                    if store.playlists.isEmpty {
+                        Text("아직 플레이리스트가 없습니다. 위에서 새로 만들어 담아 보세요.")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    } else {
+                        ForEach(store.playlists) { pl in
+                            let exists = pl.trackIds.contains(track.id)
+                            Button {
+                                store.toggleTrack(track.id, inPlaylist: pl.id)
+                            } label: {
+                                HStack {
+                                    Text(pl.name).foregroundColor(.primary)
+                                    Spacer()
+                                    Image(systemName: exists ? "checkmark.circle.fill" : "circle")
+                                        .foregroundColor(exists ? .indigo : .secondary)
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -511,6 +620,15 @@ struct AddToPlaylistSheet: View {
                 }
             }
         }
+    }
+
+    private func createPlaylistAndAddTrack() {
+        let name = trimmedNewName
+        guard !name.isEmpty else { return }
+        if let created = store.createPlaylist(name: name) {
+            store.toggleTrack(track.id, inPlaylist: created.id)
+        }
+        newPlaylistName = ""
     }
 }
 
@@ -539,6 +657,12 @@ struct MiniPlayerBar: View {
                         .lineLimit(1)
                 }
                 Spacer()
+                Button { store.toggleShuffle() } label: {
+                    Image(systemName: "shuffle")
+                        .foregroundColor(store.shuffle ? .indigo : .secondary)
+                        .padding(6)
+                }
+                .accessibilityLabel(store.shuffle ? "셔플 끄기" : "셔플 켜기")
                 Button { store.playPrevious() } label: {
                     Image(systemName: "backward.fill").padding(6)
                 }

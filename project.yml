@@ -32,11 +32,30 @@ targets:
         CURRENT_PROJECT_VERSION: "1"
         TARGETED_DEVICE_FAMILY: "1"
         ENABLE_PREVIEWS: YES
-    scheme:
-      build:
-        targets:
-          SSDAudioiOS: all
-      run:
-        config: Debug
-      archive:
-        config: Release
+
+  SSDAudioiOSTests:
+    type: bundle.unit-test
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources: [Tests]
+    dependencies:
+      - target: SSDAudioiOS
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.ssdaudio.SSDAudioiOSTests
+        GENERATE_INFOPLIST_FILE: YES
+
+schemes:
+  SSDAudioiOS:
+    build:
+      targets:
+        SSDAudioiOS: all
+        SSDAudioiOSTests: [test]
+    run:
+      config: Debug
+    test:
+      config: Debug
+      targets:
+        - SSDAudioiOSTests
+    archive:
+      config: Release

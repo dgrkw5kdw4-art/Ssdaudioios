@@ -1,0 +1,665 @@
+import Foundation
+import XCTest
+@testable import SSDAudioiOS
+
+final class SSDAudioiOSTests: XCTestCase {
+
+    private let supportedAudioExts: Set<String> = ["mp3", "m4a", "wav", "flac", "alac", "aac", "aiff", "caf"]
+
+    // MARK: - Helpers
+
+    private func makeTempDirectory(prefix: String) throws -> URL {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("\(prefix)-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        return url
+    }
+
+    @discardableResult
+    private func writeDummyFile(_ relativePath: String, in root: URL) throws -> URL {
+        let url = root.appendingPathComponent(relativePath)
+        let dir = url.deletingLastPathComponent()
+        if !FileManager.default.fileExists(atPath: dir.path) {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        try Data([0x00, 0x01, 0x02, 0x03]).write(to: url)
+        return url
+    }
+
+    @discardableResult
+    private func writeTextFile(_ text: String, _ relativePath: String, in root: URL) throws -> URL {
+        let url = root.appendingPathComponent(relativePath)
+        let dir = url.deletingLastPathComponent()
+        if !FileManager.default.fileExists(atPath: dir.path) {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        try text.write(to: url, atomically: true, encoding: .utf8)
+        return url
+    }
+
+    private func totalNodeCount(_ nodes: [FolderNode]) -> Int {
+        nodes.reduce(0) { $0 + 1 + totalNodeCount($1.children) }
+    }
+
+    private func makeTrack(relativePath: String, folderPath: String, rootPath: String) -> TrackItem {
+        let fileName = (relativePath as NSString).lastPathComponent
+        let title = (fileName as NSString).deletingPathExtension
+        let ext = (fileName as NSString).pathExtension.uppercased()
+        return TrackItem(
+            id: relativePath,
+            fileURL: URL(fileURLWithPath: rootPath + "/" + relativePath),
+            name: fileName,
+            title: title,
+            folderPath: folderPath,
+            ext: ext,
+            lrcURL: nil,
+            lrcLines: []
+        )
+    }
+
+    // MARK: - LRC Parser
+
+    func testLrcParserUTF8AndMultiTimestampAndOffset() throws {
+        let root = try makeTempDirectory(prefix: "LrcParser")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let lrc = """
+        [ar:테스트 아티스트]
+        [ti:봄날]
+        [offset:500]
+        [00:01.00][00:05.50]첫 번째 가사
+        [00:02.25]Second line
+        [00:03.123]세 번째 줄
+        [00:04.00]
+        """
+        let lrcURL = root.appendingPathComponent("utf8.lrc")
+        try lrc.write(to: lrcURL, atomically: true, encoding: .utf8)
+
+        let lines = LrcParser.parse(url: lrcURL)
+
+        // 다중 타임스탬프는 각각 별도 라인으로 분리되고, [offset:500] 은 모든 라인에 +0.5초 적용된다.
+        XCTAssertEqual(lines.count, 5)
+        XCTAssertEqual(lines[0].time, 1.5, accuracy: 0.0001)
+        XCTAssertEqual(lines[0].text, "첫 번째 가사")
+        XCTAssertEqual(lines[1].time, 2.75, accuracy: 0.0001)
+        XCTAssertEqual(lines[1].text, "Second line")
+        XCTAssertEqual(lines[2].time, 3.623, accuracy: 0.0001)
+        XCTAssertEqual(lines[2].text, "세 번째 줄")
+        XCTAssertEqual(lines[3].time, 4.5, accuracy: 0.0001)
+        XCTAssertEqual(lines[3].text, "⋯")
+        XCTAssertEqual(lines[4].time, 6.0, accuracy: 0.0001)
+        XCTAssertEqual(lines[4].text, "첫 번째 가사")
+
+        // 음수 offset 으로 0 이하가 되는 시간은 0 으로 보정되고, 한 자리 소수(0.5초)도 처리된다.
+        let negativeOffsetLRC = """
+        [offset:-500]
+        [00:00.20]잘린 시간
+        [00:01.00]정상 시간
+        [00:02.5]한 자리 소수
+        """
+        let clamped = LrcParser.parse(raw: negativeOffsetLRC)
+        XCTAssertEqual(clamped.count, 3)
+        XCTAssertEqual(clamped[0].time, 0, accuracy: 0.0001)
+        XCTAssertEqual(clamped[0].text, "잘린 시간")
+        XCTAssertEqual(clamped[1].time, 0.5, accuracy: 0.0001)
+        XCTAssertEqual(clamped[1].text, "정상 시간")
+        XCTAssertEqual(clamped[2].time, 2.0, accuracy: 0.0001)
+        XCTAssertEqual(clamped[2].text, "한 자리 소수")
+    }
+
+    // MARK: - Folder Scan & LRC Matching
+
+    func testScanFolderAndLrcMatching() throws {
+        let root = try makeTempDirectory(prefix: "ScanFolder")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        // 오디오 더미 파일 (scanFolder 는 파일 내용을 읽지 않는다)
+        try writeDummyFile("RootSong.m4a", in: root)
+        try writeDummyFile("AlbumA/First Track.mp3", in: root)
+        try writeDummyFile("AlbumA/MixedCase.MP3", in: root)
+        try writeDummyFile("AlbumA/NoLrc.wav", in: root)
+        try writeDummyFile("AlbumA/Disc1/Fallback.flac", in: root)
+        try writeDummyFile("AlbumB/Shared.mp3", in: root)
+        try writeDummyFile("AlbumB/notes.txt", in: root)
+        try writeDummyFile("AlbumA/.hidden.mp3", in: root)
+
+        // 같은 폴더의 LRC (파일명 대소문자·확장자 대소문자 무시)
+        try writeTextFile("[00:01.00]First\n", "AlbumA/First Track.lrc", in: root)
+        try writeTextFile("[00:02.00]Mixed\n", "AlbumA/mixedcase.LRC", in: root)
+        // 같은 base 이름이 여러 폴더에 있을 때는 같은 폴더의 LRC 가 우선한다.
+        try writeTextFile("[00:03.00]AlbumA Shared\n", "AlbumA/Shared.lrc", in: root)
+        try writeTextFile("[00:04.00]AlbumB Shared\n", "AlbumB/Shared.lrc", in: root)
+        // 같은 폴더에 LRC 가 없으면 다른 폴더의 동일 base 이름 LRC 로 폴백한다.
+        try writeTextFile("[00:05.00]Fallback\n", "AlbumB/Fallback.lrc", in: root)
+
+        var progressCounts: [Int] = []
+        let scanned = AudioPlayerStore.scanFolder(rootURL: root, audioExts: supportedAudioExts, progress: {
+            progressCounts.append($0)
+        })
+
+        guard let tracks = scanned else {
+            XCTFail("scanFolder returned nil")
+            return
+        }
+
+        // 오디오가 아닌 파일(notes.txt), 숨김 파일(.hidden.mp3)은 제외된다.
+        XCTAssertEqual(tracks.count, 6)
+        XCTAssertEqual(progressCounts.last, 6)
+
+        let byId = Dictionary(uniqueKeysWithValues: tracks.map { ($0.id, $0) })
+
+        let rootSong = byId["RootSong.m4a"]
+        XCTAssertNotNil(rootSong)
+        XCTAssertEqual(rootSong?.folderPath, ssdRootFolderPath)
+        XCTAssertEqual(rootSong?.title, "RootSong")
+        XCTAssertEqual(rootSong?.ext, "M4A")
+        XCTAssertNil(rootSong?.lrcURL)
+
+        let firstTrack = byId["AlbumA/First Track.mp3"]
+        XCTAssertEqual(firstTrack?.folderPath, "AlbumA")
+        XCTAssertEqual(firstTrack?.title, "First Track")
+        XCTAssertEqual(firstTrack?.ext, "MP3")
+        XCTAssertEqual(firstTrack?.lrcURL?.lastPathComponent, "First Track.lrc")
+
+        let mixedCase = byId["AlbumA/MixedCase.MP3"]
+        XCTAssertEqual(mixedCase?.title, "MixedCase")
+        XCTAssertEqual(mixedCase?.ext, "MP3")
+        XCTAssertEqual(mixedCase?.lrcURL?.lastPathComponent.lowercased(), "mixedcase.lrc")
+
+        let noLrc = byId["AlbumA/NoLrc.wav"]
+        XCTAssertEqual(noLrc?.folderPath, "AlbumA")
+        XCTAssertNil(noLrc?.lrcURL)
+
+        let fallback = byId["AlbumA/Disc1/Fallback.flac"]
+        XCTAssertEqual(fallback?.folderPath, "AlbumA/Disc1")
+        XCTAssertEqual(fallback?.title, "Fallback")
+        XCTAssertEqual(fallback?.ext, "FLAC")
+        XCTAssertEqual(fallback?.lrcURL?.lastPathComponent, "Fallback.lrc")
+        XCTAssertEqual(fallback?.lrcURL?.deletingLastPathComponent().lastPathComponent, "AlbumB")
+
+        let sharedInB = byId["AlbumB/Shared.mp3"]
+        XCTAssertEqual(sharedInB?.folderPath, "AlbumB")
+        XCTAssertEqual(sharedInB?.lrcURL?.lastPathComponent, "Shared.lrc")
+        XCTAssertEqual(sharedInB?.lrcURL?.deletingLastPathComponent().lastPathComponent, "AlbumB")
+
+        // 같은 폴더 LRC 우선 규칙: AlbumA/Shared.lrc 는 AlbumB/Shared.mp3 에 매칭되면 안 된다.
+        XCTAssertNotEqual(sharedInB?.lrcURL?.deletingLastPathComponent().lastPathComponent, "AlbumA")
+
+        // 정렬: folderPath → name 순으로 localizedStandardCompare 오름차순
+        for idx in 1..<tracks.count {
+            let prev = tracks[idx - 1]
+            let cur = tracks[idx]
+            if prev.folderPath == cur.folderPath {
+                XCTAssertNotEqual(prev.name.localizedStandardCompare(cur.name), .orderedDescending)
+            } else {
+                XCTAssertNotEqual(prev.folderPath.localizedStandardCompare(cur.folderPath), .orderedDescending)
+            }
+        }
+
+        // 스캔 결과로 폴더 트리 구성: "루트" 는 별도 합성 노드를 만들지 않는다.
+        let byFolder = AudioPlayerStore.groupTracksByFolder(tracks)
+        let tree = AudioPlayerStore.buildFolderTree(tracksByFolder: byFolder)
+        XCTAssertEqual(tree.map { $0.name }, ["AlbumA", "AlbumB"])
+        XCTAssertEqual(tree.first { $0.name == "AlbumA" }?.trackCount, 4)
+        XCTAssertEqual(tree.first { $0.name == "AlbumA" }?.directTrackCount, 3)
+        XCTAssertEqual(tree.first { $0.name == "AlbumA" }?.children.map { $0.name }, ["Disc1"])
+        XCTAssertEqual(tree.first { $0.name == "AlbumA" }?.children.first?.trackCount, 1)
+        XCTAssertEqual(tree.first { $0.name == "AlbumB" }?.trackCount, 1)
+    }
+
+    // MARK: - 100k Tracks Performance & Index Cache
+
+    func test100kTracksFolderTreeAndCachePerformance() throws {
+        let fm = FileManager.default
+        let virtualRoot = fm.temporaryDirectory
+            .appendingPathComponent("SSDAudio100kVirtualSSD", isDirectory: true)
+        let rootPath = virtualRoot.path
+
+        // 10개 대분류 × 10개 아티스트 × 20개 앨범 = 2,000개 폴더, 폴더당 50곡 = 100,000곡
+        let genreCount = 10
+        let artistCount = 10
+        let albumCount = 20
+        let tracksPerFolder = 50
+        let totalFolderCount = genreCount * artistCount * albumCount
+        let totalTrackCount = totalFolderCount * tracksPerFolder
+        XCTAssertEqual(totalFolderCount, 2_000)
+        XCTAssertEqual(totalTrackCount, 100_000)
+
+        var folderPaths: [String] = []
+        folderPaths.reserveCapacity(totalFolderCount)
+        for g in 0..<genreCount {
+            for a in 0..<artistCount {
+                for b in 0..<albumCount {
+                    folderPaths.append("장르\(g)/아티스트\(a)/앨범\(b)")
+                }
+            }
+        }
+
+        var tracks: [TrackItem] = []
+        tracks.reserveCapacity(totalTrackCount)
+        for folderPath in folderPaths {
+            for t in 0..<tracksPerFolder {
+                let fileName = "Track\(t).flac"
+                let id = folderPath + "/" + fileName
+                let lrcURL: URL? = (t % 10 == 0)
+                    ? URL(fileURLWithPath: rootPath + "/" + folderPath + "/Track\(t).lrc")
+                    : nil
+                tracks.append(TrackItem(
+                    id: id,
+                    fileURL: URL(fileURLWithPath: rootPath + "/" + id),
+                    name: fileName,
+                    title: "Track\(t)",
+                    folderPath: folderPath,
+                    ext: "FLAC",
+                    lrcURL: lrcURL,
+                    lrcLines: []
+                ))
+            }
+        }
+        XCTAssertEqual(tracks.count, totalTrackCount)
+
+        // 1) 폴더별 그룹화 + 폴더 트리 생성
+        let groupStart = CFAbsoluteTimeGetCurrent()
+        let byFolder = AudioPlayerStore.groupTracksByFolder(tracks)
+        let groupElapsed = CFAbsoluteTimeGetCurrent() - groupStart
+        XCTAssertEqual(byFolder.count, totalFolderCount)
+
+        let treeStart = CFAbsoluteTimeGetCurrent()
+        let tree = AudioPlayerStore.buildFolderTree(tracksByFolder: byFolder)
+        let treeElapsed = CFAbsoluteTimeGetCurrent() - treeStart
+
+        XCTAssertEqual(tree.count, genreCount)
+        XCTAssertEqual(tree.reduce(0) { $0 + $1.trackCount }, totalTrackCount)
+        XCTAssertEqual(tree[0].name, "장르0")
+        XCTAssertEqual(tree[0].trackCount, artistCount * albumCount * tracksPerFolder)
+        XCTAssertEqual(tree[0].directTrackCount, 0)
+        XCTAssertEqual(tree[0].children.count, artistCount)
+        XCTAssertEqual(tree[0].children[0].name, "아티스트0")
+        XCTAssertEqual(tree[0].children[0].trackCount, albumCount * tracksPerFolder)
+        XCTAssertEqual(tree[0].children[0].children.count, albumCount)
+        let leaf = tree[0].children[0].children[0]
+        XCTAssertEqual(leaf.name, "앨범0")
+        XCTAssertEqual(leaf.path, "장르0/아티스트0/앨범0")
+        XCTAssertEqual(leaf.directTrackCount, tracksPerFolder)
+        XCTAssertEqual(leaf.trackCount, tracksPerFolder)
+        XCTAssertTrue(leaf.children.isEmpty)
+        XCTAssertEqual(totalNodeCount(tree), genreCount + genreCount * artistCount + totalFolderCount)
+
+        // 2) LibraryIndexCache JSON 인코딩/디코딩
+        let cachedStart = CFAbsoluteTimeGetCurrent()
+        let cachedTracks = tracks.map { CachedTrack(track: $0, rootPath: rootPath) }
+        let cachedElapsed = CFAbsoluteTimeGetCurrent() - cachedStart
+
+        let savedAt = Date(timeIntervalSince1970: 1_800_000_000)
+        let cache = LibraryIndexCache(
+            rootPath: rootPath,
+            rootName: virtualRoot.lastPathComponent,
+            savedAt: savedAt,
+            tracks: cachedTracks
+        )
+
+        let encoder = JSONEncoder()
+        let encodeStart = CFAbsoluteTimeGetCurrent()
+        let data = try encoder.encode(cache)
+        let encodeElapsed = CFAbsoluteTimeGetCurrent() - encodeStart
+        XCTAssertGreaterThan(data.count, 0)
+
+        let decoder = JSONDecoder()
+        let decodeStart = CFAbsoluteTimeGetCurrent()
+        let decoded = try decoder.decode(LibraryIndexCache.self, from: data)
+        let decodeElapsed = CFAbsoluteTimeGetCurrent() - decodeStart
+
+        XCTAssertEqual(decoded.version, 1)
+        XCTAssertEqual(decoded.rootPath, rootPath)
+        XCTAssertEqual(decoded.rootName, virtualRoot.lastPathComponent)
+        XCTAssertEqual(decoded.savedAt.timeIntervalSince1970, savedAt.timeIntervalSince1970, accuracy: 0.001)
+        XCTAssertEqual(decoded.tracks.count, totalTrackCount)
+        XCTAssertEqual(
+            decoded.tracks.reduce(0) { $0 + ($1.lrcRelPath != nil ? 1 : 0) },
+            totalTrackCount / 10
+        )
+
+        // 100,000곡 전체가 같은 순서·내용으로 왕복되는지 샘플과 경계를 확인한다.
+        let sampleIndices = [0, 1, 9, 10, 49, 50, 12_345, totalTrackCount - 1]
+        for i in sampleIndices {
+            let original = cachedTracks[i]
+            let restored = decoded.tracks[i]
+            XCTAssertEqual(restored.id, original.id, "index \(i)")
+            XCTAssertEqual(restored.name, original.name, "index \(i)")
+            XCTAssertEqual(restored.title, original.title, "index \(i)")
+            XCTAssertEqual(restored.folderPath, original.folderPath, "index \(i)")
+            XCTAssertEqual(restored.ext, original.ext, "index \(i)")
+            XCTAssertEqual(restored.lrcRelPath, original.lrcRelPath, "index \(i)")
+        }
+        XCTAssertEqual(decoded.tracks[0].lrcRelPath, "장르0/아티스트0/앨범0/Track0.lrc")
+        XCTAssertNil(decoded.tracks[1].lrcRelPath)
+        XCTAssertEqual(decoded.tracks[10].lrcRelPath, "장르0/아티스트0/앨범0/Track10.lrc")
+        XCTAssertNil(decoded.tracks[9].lrcRelPath)
+
+        // 상대 경로 메타데이터로 fileURL/lrcURL 을 다시 만든다.
+        let restoredRootURL = URL(fileURLWithPath: "/Volumes/RestoredSSD", isDirectory: true)
+        let restoredTrack = decoded.tracks[10].toTrackItem(rootURL: restoredRootURL)
+        XCTAssertEqual(restoredTrack.id, "장르0/아티스트0/앨범0/Track10.flac")
+        XCTAssertEqual(restoredTrack.fileURL.path, "/Volumes/RestoredSSD/장르0/아티스트0/앨범0/Track10.flac")
+        XCTAssertEqual(restoredTrack.name, "Track10.flac")
+        XCTAssertEqual(restoredTrack.title, "Track10")
+        XCTAssertEqual(restoredTrack.folderPath, "장르0/아티스트0/앨범0")
+        XCTAssertEqual(restoredTrack.ext, "FLAC")
+        XCTAssertEqual(restoredTrack.lrcURL?.path, "/Volumes/RestoredSSD/장르0/아티스트0/앨범0/Track10.lrc")
+        XCTAssertTrue(restoredTrack.lrcLines.isEmpty)
+        XCTAssertNil(decoded.tracks[1].toTrackItem(rootURL: restoredRootURL).lrcURL)
+
+        // 3) 실제 파일 저장/복원 정합성
+        let cacheDir = try makeTempDirectory(prefix: "IndexCache100k")
+        defer { try? fm.removeItem(at: cacheDir) }
+        let tempCacheFile = cacheDir.appendingPathComponent("library_index_v1.json")
+
+        let fileRoundTripStart = CFAbsoluteTimeGetCurrent()
+        try data.write(to: tempCacheFile, options: [.atomic])
+        let fileData = try Data(contentsOf: tempCacheFile)
+        let decodedFromFile = try decoder.decode(LibraryIndexCache.self, from: fileData)
+        let fileRoundTripElapsed = CFAbsoluteTimeGetCurrent() - fileRoundTripStart
+
+        XCTAssertEqual(fileData.count, data.count)
+        XCTAssertEqual(decodedFromFile.tracks.count, totalTrackCount)
+        XCTAssertEqual(decodedFromFile.tracks.first?.id, cachedTracks.first?.id)
+        XCTAssertEqual(decodedFromFile.tracks.last?.id, cachedTracks.last?.id)
+        XCTAssertEqual(decodedFromFile.rootPath, rootPath)
+
+        // 4) AudioPlayerStore 의 실제 인덱스 캐시 저장/복원 함수 확인
+        //    (시뮬레이터 앱 컨테이너의 기존 캐시 파일은 백업 후 되돌린다.)
+        let realCacheURL = AudioPlayerStore.indexCacheURL()
+        let originalCacheData = realCacheURL.flatMap { try? Data(contentsOf: $0) }
+        defer {
+            if let realCacheURL {
+                if let originalCacheData {
+                    try? originalCacheData.write(to: realCacheURL, options: [.atomic])
+                } else {
+                    try? fm.removeItem(at: realCacheURL)
+                }
+            }
+        }
+
+        let saveStart = CFAbsoluteTimeGetCurrent()
+        AudioPlayerStore.saveIndexCache(cachedTracks, rootPath: rootPath, rootName: virtualRoot.lastPathComponent)
+        let saveElapsed = CFAbsoluteTimeGetCurrent() - saveStart
+
+        let loadStart = CFAbsoluteTimeGetCurrent()
+        let loaded = AudioPlayerStore.loadIndexCache(rootURL: virtualRoot)
+        let loadElapsed = CFAbsoluteTimeGetCurrent() - loadStart
+
+        XCTAssertNotNil(loaded)
+        XCTAssertEqual(loaded?.tracks.count, totalTrackCount)
+        XCTAssertEqual(loaded?.tracks[10].id, decoded.tracks[10].id)
+        XCTAssertEqual(loaded?.tracks[10].lrcRelPath, decoded.tracks[10].lrcRelPath)
+        XCTAssertEqual(loaded?.rootPath, rootPath)
+        XCTAssertEqual(loaded?.rootName, virtualRoot.lastPathComponent)
+        XCTAssertNil(AudioPlayerStore.loadIndexCache(rootURL: URL(fileURLWithPath: "/tmp/OtherSSD", isDirectory: true)))
+
+        print("[100k] group=\(groupElapsed)s tree=\(treeElapsed)s cached=\(cachedElapsed)s encode=\(encodeElapsed)s decode=\(decodeElapsed)s fileRoundTrip=\(fileRoundTripElapsed)s save=\(saveElapsed)s load=\(loadElapsed)s bytes=\(data.count)")
+
+        // 대용량에서도 선형 시간으로 유지되는지 확인할 여유 있는 상한
+        XCTAssertLessThan(groupElapsed, 5.0, "groupTracksByFolder too slow: \(groupElapsed)s")
+        XCTAssertLessThan(treeElapsed, 5.0, "buildFolderTree too slow: \(treeElapsed)s")
+        XCTAssertLessThan(encodeElapsed, 15.0, "JSON encode too slow: \(encodeElapsed)s")
+        XCTAssertLessThan(decodeElapsed, 15.0, "JSON decode too slow: \(decodeElapsed)s")
+        XCTAssertLessThan(fileRoundTripElapsed, 20.0, "file round trip too slow: \(fileRoundTripElapsed)s")
+        XCTAssertLessThan(saveElapsed, 20.0, "saveIndexCache too slow: \(saveElapsed)s")
+        XCTAssertLessThan(loadElapsed, 15.0, "loadIndexCache too slow: \(loadElapsed)s")
+    }
+
+    // MARK: - Folder & Search Lookup
+
+    @MainActor
+    func testFolderAndSearchLookup() async {
+        let rootURL = URL(fileURLWithPath: "/tmp/SSDAudioLookupSSD", isDirectory: true)
+        let rootPath = rootURL.path
+
+        let tracks: [TrackItem] = [
+            makeTrack(relativePath: "Jazz/Ballad/Blue Moon.mp3", folderPath: "Jazz/Ballad", rootPath: rootPath),
+            makeTrack(relativePath: "Jazz/Ballad/Autumn Leaves.flac", folderPath: "Jazz/Ballad", rootPath: rootPath),
+            makeTrack(relativePath: "Jazz/Upbeat/Sunny.wav", folderPath: "Jazz/Upbeat", rootPath: rootPath),
+            makeTrack(relativePath: "Jazz/Upbeat/Take Five.mp3", folderPath: "Jazz/Upbeat", rootPath: rootPath),
+            makeTrack(relativePath: "Classical/Piano/Moonlight Sonata.mp3", folderPath: "Classical/Piano", rootPath: rootPath),
+            makeTrack(relativePath: "Classical/Piano/봄의 노래.mp3", folderPath: "Classical/Piano", rootPath: rootPath),
+            makeTrack(relativePath: "K-Pop/봄날.m4a", folderPath: "K-Pop", rootPath: rootPath),
+            makeTrack(relativePath: "RootSong.m4a", folderPath: ssdRootFolderPath, rootPath: rootPath)
+        ]
+
+        let byFolder = AudioPlayerStore.groupTracksByFolder(tracks)
+        let tree = AudioPlayerStore.buildFolderTree(tracksByFolder: byFolder)
+
+        let store = AudioPlayerStore()
+        store.applyTracks(tracks, byFolder: byFolder, tree: tree)
+
+        // 인덱스 조회
+        XCTAssertEqual(store.tracks.count, tracks.count)
+        XCTAssertEqual(store.tracksById.count, tracks.count)
+        XCTAssertEqual(store.tracksByFolder.count, 5) // Jazz/Ballad, Jazz/Upbeat, Classical/Piano, K-Pop, 루트
+        XCTAssertEqual(store.rootTracks.map { $0.id }, ["RootSong.m4a"])
+        XCTAssertEqual(store.tracks(inFolder: "Jazz/Ballad").map { $0.id }, ["Jazz/Ballad/Blue Moon.mp3", "Jazz/Ballad/Autumn Leaves.flac"])
+        XCTAssertEqual(store.tracks(inFolder: "Classical/Piano").count, 2)
+        XCTAssertEqual(store.tracks(inFolder: "K-Pop").map { $0.id }, ["K-Pop/봄날.m4a"])
+        XCTAssertTrue(store.tracks(inFolder: "Jazz").isEmpty)          // 상위 폴더에는 직속 곡이 없음
+        XCTAssertTrue(store.tracks(inFolder: "Unknown/Folder").isEmpty)
+        XCTAssertEqual(store.track(id: "K-Pop/봄날.m4a")?.title, "봄날")
+        XCTAssertNil(store.track(id: "missing.mp3"))
+        XCTAssertEqual(store.tracksIncludingSubfolders(inFolder: "Jazz").map { $0.id }, [
+            "Jazz/Ballad/Blue Moon.mp3",
+            "Jazz/Ballad/Autumn Leaves.flac",
+            "Jazz/Upbeat/Sunny.wav",
+            "Jazz/Upbeat/Take Five.mp3"
+        ])
+        XCTAssertEqual(store.tracksIncludingSubfolders(inFolder: "Jazz/Ballad").map { $0.id }, [
+            "Jazz/Ballad/Blue Moon.mp3",
+            "Jazz/Ballad/Autumn Leaves.flac"
+        ])
+        XCTAssertTrue(store.tracksIncludingSubfolders(inFolder: "Unknown").isEmpty)
+        XCTAssertEqual(
+            store.tracks(forIds: ["Jazz/Upbeat/Sunny.wav", "missing.mp3", "RootSong.m4a"]).map { $0.id },
+            ["Jazz/Upbeat/Sunny.wav", "RootSong.m4a"]
+        )
+
+        // 폴더 트리 조회: 합성 "루트" 노드는 제외되고, 정렬·직속/총 곡 수가 맞아야 한다.
+        XCTAssertEqual(store.folderTree.map { $0.name }, ["Classical", "Jazz", "K-Pop"])
+        XCTAssertEqual(store.folderTree.first { $0.name == "Jazz" }?.trackCount, 4)
+        XCTAssertEqual(store.folderTree.first { $0.name == "Jazz" }?.directTrackCount, 0)
+        XCTAssertEqual(store.folderTree.first { $0.name == "Jazz" }?.children.map { $0.name }, ["Ballad", "Upbeat"])
+        XCTAssertEqual(store.folderTree.first { $0.name == "Jazz" }?.children.first { $0.name == "Ballad" }?.directTrackCount, 2)
+        XCTAssertEqual(store.folderTree.first { $0.name == "Jazz" }?.children.first { $0.name == "Ballad" }?.trackCount, 2)
+        XCTAssertEqual(store.folderTree.first { $0.name == "Classical" }?.trackCount, 2)
+        XCTAssertEqual(store.folderTree.first { $0.name == "K-Pop" }?.trackCount, 1)
+
+        // 검색: 제목·폴더 경로·파일 이름에서 찾고, 대소문자/로캘 표준 비교를 따른다.
+        let titleResult = AudioPlayerStore.searchTracks(in: store.tracks, query: "blue", limit: 200)
+        XCTAssertEqual(titleResult.matches.map { $0.id }, ["Jazz/Ballad/Blue Moon.mp3"])
+        XCTAssertFalse(titleResult.truncated)
+
+        let folderResult = AudioPlayerStore.searchTracks(in: store.tracks, query: "jazz/ballad", limit: 200)
+        XCTAssertEqual(
+            Set(folderResult.matches.map { $0.id }),
+            Set(["Jazz/Ballad/Blue Moon.mp3", "Jazz/Ballad/Autumn Leaves.flac"])
+        )
+        XCTAssertFalse(folderResult.truncated)
+
+        let koreanResult = AudioPlayerStore.searchTracks(in: store.tracks, query: "봄", limit: 200)
+        XCTAssertEqual(
+            Set(koreanResult.matches.map { $0.id }),
+            Set(["Classical/Piano/봄의 노래.mp3", "K-Pop/봄날.m4a"])
+        )
+
+        let nameResult = AudioPlayerStore.searchTracks(in: store.tracks, query: ".flac", limit: 200)
+        XCTAssertEqual(nameResult.matches.map { $0.id }, ["Jazz/Ballad/Autumn Leaves.flac"])
+
+        // limit 절단과 truncated 플래그
+        let limited = AudioPlayerStore.searchTracks(in: store.tracks, query: "jazz", limit: 2)
+        XCTAssertEqual(limited.matches.map { $0.id }, ["Jazz/Ballad/Blue Moon.mp3", "Jazz/Ballad/Autumn Leaves.flac"])
+        XCTAssertTrue(limited.truncated)
+
+        let exact = AudioPlayerStore.searchTracks(in: store.tracks, query: "jazz", limit: 4)
+        XCTAssertEqual(exact.matches.count, 4)
+        XCTAssertFalse(exact.truncated)
+
+        let none = AudioPlayerStore.searchTracks(in: store.tracks, query: "존재하지않는검색어", limit: 200)
+        XCTAssertTrue(none.matches.isEmpty)
+        XCTAssertFalse(none.truncated)
+
+        let blank = AudioPlayerStore.searchTracks(in: store.tracks, query: "   \n", limit: 200)
+        XCTAssertTrue(blank.matches.isEmpty)
+        XCTAssertFalse(blank.truncated)
+    }
+
+    // MARK: - Shuffle Playback & Queue
+
+    @MainActor
+    func testShufflePlaybackAndQueue() async {
+        let rootURL = URL(fileURLWithPath: "/tmp/SSDAudioShuffleSSD", isDirectory: true)
+        let rootPath = rootURL.path
+        let tracks = (0..<5).map { i in
+            makeTrack(relativePath: "Mix/Track\(i).mp3", folderPath: "Mix", rootPath: rootPath)
+        }
+        let byFolder = AudioPlayerStore.groupTracksByFolder(tracks)
+        let tree = AudioPlayerStore.buildFolderTree(tracksByFolder: byFolder)
+
+        let store = AudioPlayerStore()
+        store.applyTracks(tracks, byFolder: byFolder, tree: tree)
+        store.currentTrack = nil
+
+        // 전체 재생: 셔플을 끄고 목록 순서대로 첫 곡을 재생하며 큐를 채운다.
+        store.shuffle = true
+        store.playAll(tracks)
+        XCTAssertFalse(store.shuffle)
+        XCTAssertEqual(store.currentTrack?.id, "Mix/Track0.mp3")
+        XCTAssertEqual(store.queue, tracks.map { $0.id })
+
+        store.playNext()
+        XCTAssertEqual(store.currentTrack?.id, "Mix/Track1.mp3")
+        store.playNext()
+        XCTAssertEqual(store.currentTrack?.id, "Mix/Track2.mp3")
+        store.playPrevious()
+        XCTAssertEqual(store.currentTrack?.id, "Mix/Track1.mp3")
+
+        // 셔플 토글
+        let before = store.shuffle
+        store.toggleShuffle()
+        XCTAssertEqual(store.shuffle, !before)
+        store.toggleShuffle()
+        XCTAssertEqual(store.shuffle, before)
+
+        // 셔플 재생: shuffle = true, 목록 전체가 큐, 첫 곡은 목록 안의 무작위 곡
+        store.shufflePlay(tracks)
+        XCTAssertTrue(store.shuffle)
+        XCTAssertEqual(store.queue, tracks.map { $0.id })
+        let idSet = Set(tracks.map { $0.id })
+        let first = store.currentTrack?.id
+        XCTAssertNotNil(first)
+        XCTAssertTrue(idSet.contains(first ?? ""))
+
+        // 셔플 상태에서 다음 곡은 항상 큐 안에 있고 바로 이전 곡과 다르다.
+        var previous = first
+        for _ in 0..<20 {
+            store.playNext()
+            let current = store.currentTrack?.id
+            XCTAssertNotNil(current)
+            XCTAssertTrue(idSet.contains(current ?? ""))
+            XCTAssertNotEqual(current, previous)
+            previous = current
+        }
+
+        // 빈 목록은 아무것도 바꾸지 않는다.
+        let lastTrack = store.currentTrack?.id
+        let lastShuffle = store.shuffle
+        store.playAll([])
+        XCTAssertEqual(store.currentTrack?.id, lastTrack)
+        store.shufflePlay([])
+        XCTAssertEqual(store.shuffle, lastShuffle)
+        XCTAssertEqual(store.currentTrack?.id, lastTrack)
+    }
+
+    // MARK: - Playlist CRUD & Reorder
+
+    @MainActor
+    func testPlaylistCRUDAndReorder() async {
+        let store = AudioPlayerStore()
+        let defaults = UserDefaults.standard
+        let key = store.libraryStorageKey
+        let originalData = defaults.data(forKey: key)
+        defer {
+            if let originalData {
+                defaults.set(originalData, forKey: key)
+            } else {
+                defaults.removeObject(forKey: key)
+            }
+        }
+        defaults.removeObject(forKey: key)
+        store.playlists.removeAll()
+        store.favorites.removeAll()
+        store.lrcOffsets.removeAll()
+
+        // 빈 이름은 만들지 않는다.
+        XCTAssertNil(store.createPlaylist(name: "   "))
+        XCTAssertTrue(store.playlists.isEmpty)
+
+        guard let roadTrip = store.createPlaylist(name: "  드라이브  ") else {
+            XCTFail("playlist creation failed")
+            return
+        }
+        XCTAssertEqual(roadTrip.name, "드라이브")
+        XCTAssertTrue(roadTrip.trackIds.isEmpty)
+        guard let focus = store.createPlaylist(name: "작업") else {
+            XCTFail("playlist creation failed")
+            return
+        }
+        XCTAssertEqual(store.playlists.map { $0.name }, ["드라이브", "작업"])
+
+        // 곡 담기/빼기 (토글)
+        store.toggleTrack("A.mp3", inPlaylist: roadTrip.id)
+        store.toggleTrack("B.mp3", inPlaylist: roadTrip.id)
+        store.toggleTrack("C.mp3", inPlaylist: roadTrip.id)
+        store.toggleTrack("D.mp3", inPlaylist: roadTrip.id)
+        XCTAssertEqual(store.playlists.first { $0.id == roadTrip.id }?.trackIds, ["A.mp3", "B.mp3", "C.mp3", "D.mp3"])
+        store.toggleTrack("B.mp3", inPlaylist: roadTrip.id)
+        XCTAssertEqual(store.playlists.first { $0.id == roadTrip.id }?.trackIds, ["A.mp3", "C.mp3", "D.mp3"])
+
+        // 없는 플레이리스트는 무시된다.
+        store.toggleTrack("X.mp3", inPlaylist: "no-such-playlist")
+        XCTAssertEqual(store.playlists.first { $0.id == focus.id }?.trackIds, [])
+
+        // 순서 변경: [A, C, D] 에서 D(2)를 맨 앞으로 -> [D, A, C]
+        store.moveTrack(fromOffsets: IndexSet(integer: 2), toOffset: 0, inPlaylist: roadTrip.id)
+        XCTAssertEqual(store.playlists.first { $0.id == roadTrip.id }?.trackIds, ["D.mp3", "A.mp3", "C.mp3"])
+
+        // [D, A, C] 에서 D(0)를 offset 2로 -> [A, D, C] (SwiftUI onMove 규약)
+        store.moveTrack(fromOffsets: IndexSet(integer: 0), toOffset: 2, inPlaylist: roadTrip.id)
+        XCTAssertEqual(store.playlists.first { $0.id == roadTrip.id }?.trackIds, ["A.mp3", "D.mp3", "C.mp3"])
+
+        // 여러 항목 이동: [A, D, C] 에서 index 0과 2를 맨 뒤(offset 3)로 -> [D, A, C]
+        store.moveTrack(fromOffsets: IndexSet([0, 2]), toOffset: 3, inPlaylist: roadTrip.id)
+        XCTAssertEqual(store.playlists.first { $0.id == roadTrip.id }?.trackIds, ["D.mp3", "A.mp3", "C.mp3"])
+
+        // 스와이프 삭제: [D, A, C] 에서 index 1 삭제 -> [D, C]
+        store.removeTrack(atOffsets: IndexSet(integer: 1), inPlaylist: roadTrip.id)
+        XCTAssertEqual(store.playlists.first { $0.id == roadTrip.id }?.trackIds, ["D.mp3", "C.mp3"])
+        // 범위를 벗어난 삭제는 무시한다.
+        store.removeTrack(atOffsets: IndexSet(integer: 10), inPlaylist: roadTrip.id)
+        XCTAssertEqual(store.playlists.first { $0.id == roadTrip.id }?.trackIds, ["D.mp3", "C.mp3"])
+
+        // 이름 변경 (공백 제거, 빈 이름·없는 id는 무시)
+        store.renamePlaylist(roadTrip.id, to: "  주말 드라이브  ")
+        XCTAssertEqual(store.playlists.first { $0.id == roadTrip.id }?.name, "주말 드라이브")
+        store.renamePlaylist(roadTrip.id, to: "   ")
+        XCTAssertEqual(store.playlists.first { $0.id == roadTrip.id }?.name, "주말 드라이브")
+        store.renamePlaylist("missing-id", to: "무시")
+        XCTAssertEqual(store.playlists.map { $0.name }, ["주말 드라이브", "작업"])
+
+        // 저장된 내용이 UserDefaults에서 다시 로드되는지 확인
+        let reloaded = AudioPlayerStore()
+        XCTAssertEqual(reloaded.playlists.first { $0.id == roadTrip.id }?.name, "주말 드라이브")
+        XCTAssertEqual(reloaded.playlists.first { $0.id == roadTrip.id }?.trackIds, ["D.mp3", "C.mp3"])
+        XCTAssertEqual(reloaded.playlists.first { $0.id == focus.id }?.name, "작업")
+
+        // 플레이리스트 삭제
+        store.deletePlaylist(focus.id)
+        XCTAssertEqual(store.playlists.map { $0.id }, [roadTrip.id])
+    }
+}

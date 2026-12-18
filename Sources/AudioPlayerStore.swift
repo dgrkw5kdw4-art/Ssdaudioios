@@ -4,7 +4,7 @@ import MediaPlayer
 import Combine
 
 /// 루트 바로 아래에 있는 곡들의 folderPath 표기
-private let ssdRootFolderPath = "루트"
+let ssdRootFolderPath = "루트"
 
 /// 폴더 트리를 O(N)에 가깝게 만들기 위한 참조 기반 빌더.
 /// 고유 폴더 경로마다 한 번만 노드를 만들고, 직속 곡 수를 상위 노드로 누적한다.
@@ -97,11 +97,11 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
     private(set) var tracksByFolder: [String: [TrackItem]] = [:]
 
     private let supportedAudioExts: Set<String> = ["mp3", "m4a", "wav", "flac", "alac", "aac", "aiff", "caf"]
-    private let libraryStorageKey = "ssd_audio_saved_library_v1"
+    let libraryStorageKey = "ssd_audio_saved_library_v1"
     private let bookmarkManager = BookmarkManager()
     private var audioPlayer: AVAudioPlayer?
     private var timer: Timer?
-    private var queue: [String] = []
+    private(set) var queue: [String] = []
     private var queueIndexById: [String: Int] = [:]
     private var connectedRootPath: String?
     private var connectedRootURL: URL?
@@ -136,6 +136,59 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
 
     var rootTracks: [TrackItem] {
         tracksByFolder[ssdRootFolderPath] ?? []
+    }
+
+    /// 해당 폴더의 직속 곡과 모든 하위 폴더 곡을 라이브러리 순서대로 돌려준다.
+    func tracksIncludingSubfolders(inFolder folderPath: String) -> [TrackItem] {
+        let prefix = folderPath + "/"
+        return tracks.filter { $0.folderPath == folderPath || $0.folderPath.hasPrefix(prefix) }
+    }
+
+    // MARK: - Shuffle & Queue Playback
+    func toggleShuffle() {
+        shuffle.toggle()
+    }
+
+    /// 주어진 목록을 순서대로 재생한다. (셔플 끔)
+    func playAll(_ list: [TrackItem]) {
+        guard let first = list.first else { return }
+        shuffle = false
+        play(track: first, customQueue: list)
+    }
+
+    /// 주어진 목록을 큐로 잡고 셔플 모드로 첫 랜덤 곡을 재생한다.
+    func shufflePlay(_ list: [TrackItem]) {
+        guard !list.isEmpty else { return }
+        shuffle = true
+        let start = list.randomElement() ?? list[0]
+        play(track: start, customQueue: list)
+    }
+
+    /// 제목·폴더 경로·파일 이름에서 검색어를 찾는다. (대소문자·로캘 표준 비교)
+    /// 화면 검색과 단위 테스트가 같은 구현을 사용하도록 여기서 공유한다.
+    nonisolated static func searchTracks(
+        in tracks: [TrackItem],
+        query rawQuery: String,
+        limit: Int = 200
+    ) -> (matches: [TrackItem], truncated: Bool) {
+        let query = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty, limit > 0 else { return ([], false) }
+
+        var matches: [TrackItem] = []
+        matches.reserveCapacity(min(limit, 64))
+        var truncated = false
+        for track in tracks {
+            if track.title.localizedStandardContains(query)
+                || track.folderPath.localizedStandardContains(query)
+                || track.name.localizedStandardContains(query) {
+                if matches.count >= limit {
+                    truncated = true
+                    break
+                }
+                matches.append(track)
+            }
+        }
+        return (matches, truncated)
     }
 
     // MARK: - Bookmark Auto-Reconnect
@@ -273,7 +326,7 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
         return true
     }
 
-    private func applyTracks(_ newTracks: [TrackItem], byFolder: [String: [TrackItem]], tree: [FolderNode]) {
+    func applyTracks(_ newTracks: [TrackItem], byFolder: [String: [TrackItem]], tree: [FolderNode]) {
         var index: [String: TrackItem] = [:]
         index.reserveCapacity(newTracks.count)
         for track in newTracks {
@@ -320,7 +373,7 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
         return rel
     }
 
-    nonisolated private static func scanFolder(
+    nonisolated static func scanFolder(
         rootURL: URL,
         audioExts: Set<String>,
         progress: ((Int) -> Void)? = nil
@@ -389,7 +442,7 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
         }
     }
 
-    nonisolated private static func groupTracksByFolder(_ tracks: [TrackItem]) -> [String: [TrackItem]] {
+    nonisolated static func groupTracksByFolder(_ tracks: [TrackItem]) -> [String: [TrackItem]] {
         var dict: [String: [TrackItem]] = [:]
         dict.reserveCapacity(256)
         for track in tracks {
@@ -398,7 +451,7 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
         return dict
     }
 
-    nonisolated private static func buildFolderTree(tracksByFolder: [String: [TrackItem]]) -> [FolderNode] {
+    nonisolated static func buildFolderTree(tracksByFolder: [String: [TrackItem]]) -> [FolderNode] {
         let builder = FolderTreeBuilder()
         for (folderPath, items) in tracksByFolder {
             // 루트 직속 곡은 별도 섹션에서 보여주므로 합성 폴더 노드는 만들지 않는다.
@@ -409,7 +462,7 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
     }
 
     // MARK: - Local Index Cache (Application Support JSON)
-    nonisolated private static func indexCacheURL() -> URL? {
+    nonisolated static func indexCacheURL() -> URL? {
         let fm = FileManager.default
         guard let base = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
             return nil
@@ -421,7 +474,7 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
         return dir.appendingPathComponent("library_index_v1.json")
     }
 
-    nonisolated private static func loadIndexCache(rootURL: URL) -> LibraryIndexCache? {
+    nonisolated static func loadIndexCache(rootURL: URL) -> LibraryIndexCache? {
         guard let url = indexCacheURL(), let data = try? Data(contentsOf: url) else { return nil }
         guard let cache = try? JSONDecoder().decode(LibraryIndexCache.self, from: data) else { return nil }
         let standardized = rootURL.standardizedFileURL.path
@@ -431,7 +484,7 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
         return nil
     }
 
-    nonisolated private static func saveIndexCache(_ tracks: [CachedTrack], rootPath: String, rootName: String) {
+    nonisolated static func saveIndexCache(_ tracks: [CachedTrack], rootPath: String, rootName: String) {
         guard let url = indexCacheURL() else { return }
         let payload = LibraryIndexCache(rootPath: rootPath, rootName: rootName, savedAt: Date(), tracks: tracks)
         guard let data = try? JSONEncoder().encode(payload) else { return }
@@ -687,10 +740,20 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
         saveLibrary()
     }
 
-    func createPlaylist(name: String) {
+    @discardableResult
+    func createPlaylist(name: String) -> Playlist? {
         let trimmed = name.trimmingCharacters(in: .whitespaces)
-        guard !trimmed.isEmpty else { return }
-        playlists.append(Playlist(name: trimmed))
+        guard !trimmed.isEmpty else { return nil }
+        let playlist = Playlist(name: trimmed)
+        playlists.append(playlist)
+        saveLibrary()
+        return playlist
+    }
+
+    func renamePlaylist(_ id: String, to newName: String) {
+        let trimmed = newName.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty, let idx = playlists.firstIndex(where: { $0.id == id }) else { return }
+        playlists[idx].name = trimmed
         saveLibrary()
     }
 
@@ -706,6 +769,35 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
         } else {
             playlists[idx].trackIds.append(trackId)
         }
+        saveLibrary()
+    }
+
+    /// 플레이리스트에서 지정한 순번들의 곡을 삭제한다.
+    func removeTrack(atOffsets offsets: IndexSet, inPlaylist playlistId: String) {
+        guard let idx = playlists.firstIndex(where: { $0.id == playlistId }) else { return }
+        let valid = offsets.filter { $0 >= 0 && $0 < playlists[idx].trackIds.count }.sorted(by: >)
+        guard !valid.isEmpty else { return }
+        for offset in valid {
+            playlists[idx].trackIds.remove(at: offset)
+        }
+        saveLibrary()
+    }
+
+    /// 플레이리스트 안의 곡 순서를 옮긴다. (SwiftUI onMove 의 fromOffsets/toOffset 규약)
+    func moveTrack(fromOffsets source: IndexSet, toOffset destination: Int, inPlaylist playlistId: String) {
+        guard let idx = playlists.firstIndex(where: { $0.id == playlistId }) else { return }
+        var ids = playlists[idx].trackIds
+        let sortedSource = source.filter { $0 >= 0 && $0 < ids.count }.sorted()
+        guard !sortedSource.isEmpty else { return }
+
+        let moving = sortedSource.map { ids[$0] }
+        for offset in sortedSource.reversed() {
+            ids.remove(at: offset)
+        }
+        let removedBeforeDestination = sortedSource.filter { $0 < destination }.count
+        let insertIndex = max(0, min(ids.count, destination - removedBeforeDestination))
+        ids.insert(contentsOf: moving, at: insertIndex)
+        playlists[idx].trackIds = ids
         saveLibrary()
     }
 
