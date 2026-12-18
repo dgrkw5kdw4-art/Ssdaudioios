@@ -470,16 +470,14 @@ final class SSDAudioiOSTests: XCTestCase {
         XCTAssertEqual(store.folderTree.first { $0.name == "Classical" }?.trackCount, 2)
         XCTAssertEqual(store.folderTree.first { $0.name == "K-Pop" }?.trackCount, 1)
 
-        // 검색: 제목·폴더 경로·파일 이름에서 찾고, 대소문자/로캘 표준 비교를 따른다.
+        // 검색: 곡 검색(searchTracks)은 곡 제목(title)에만 반영한다. (대소문자/로캘 표준 비교)
         let titleResult = AudioPlayerStore.searchTracks(in: store.tracks, query: "blue", limit: 200)
         XCTAssertEqual(titleResult.matches.map { $0.id }, ["Jazz/Ballad/Blue Moon.mp3"])
         XCTAssertFalse(titleResult.truncated)
 
+        // 폴더 경로·확장자명만 맞는 곡은 곡 섹션에 섞이지 않는다. (폴더는 searchFolders 가 담당)
         let folderResult = AudioPlayerStore.searchTracks(in: store.tracks, query: "jazz/ballad", limit: 200)
-        XCTAssertEqual(
-            Set(folderResult.matches.map { $0.id }),
-            Set(["Jazz/Ballad/Blue Moon.mp3", "Jazz/Ballad/Autumn Leaves.flac"])
-        )
+        XCTAssertTrue(folderResult.matches.isEmpty)
         XCTAssertFalse(folderResult.truncated)
 
         let koreanResult = AudioPlayerStore.searchTracks(in: store.tracks, query: "봄", limit: 200)
@@ -489,15 +487,15 @@ final class SSDAudioiOSTests: XCTestCase {
         )
 
         let nameResult = AudioPlayerStore.searchTracks(in: store.tracks, query: ".flac", limit: 200)
-        XCTAssertEqual(nameResult.matches.map { $0.id }, ["Jazz/Ballad/Autumn Leaves.flac"])
+        XCTAssertTrue(nameResult.matches.isEmpty)
 
-        // limit 절단과 truncated 플래그
-        let limited = AudioPlayerStore.searchTracks(in: store.tracks, query: "jazz", limit: 2)
+        // "n" 은 Blue Moon, Autumn Leaves, Sunny, Moonlight Sonata, RootSong 5곡 제목에 들어간다.
+        let limited = AudioPlayerStore.searchTracks(in: store.tracks, query: "n", limit: 2)
         XCTAssertEqual(limited.matches.map { $0.id }, ["Jazz/Ballad/Blue Moon.mp3", "Jazz/Ballad/Autumn Leaves.flac"])
         XCTAssertTrue(limited.truncated)
 
-        let exact = AudioPlayerStore.searchTracks(in: store.tracks, query: "jazz", limit: 4)
-        XCTAssertEqual(exact.matches.count, 4)
+        let exact = AudioPlayerStore.searchTracks(in: store.tracks, query: "n", limit: 5)
+        XCTAssertEqual(exact.matches.count, 5)
         XCTAssertFalse(exact.truncated)
 
         let none = AudioPlayerStore.searchTracks(in: store.tracks, query: "존재하지않는검색어", limit: 200)
@@ -699,16 +697,14 @@ final class SSDAudioiOSTests: XCTestCase {
             makeArtistTrack(relativePath: "Jazz/e.mp3", folderPath: "Jazz", rootPath: rootPath, artist: nil)
         ]
 
-        // 1) 통합 검색(searchTracks)이 artist 도 함께 검색한다.
+        // 1) 곡 검색(searchTracks)은 제목에만 반영: 아티스트명·폴더명만 맞는 곡은 곡 섹션에 섞이지 않는다.
         let btsResult = AudioPlayerStore.searchTracks(in: tracks, query: "bts", limit: 200)
-        XCTAssertEqual(Set(btsResult.matches.map { $0.id }), Set(["K-Pop/a.mp3", "K-Pop/b.mp3"]))
-        XCTAssertFalse(btsResult.truncated)
-
-        let koreanResult = AudioPlayerStore.searchTracks(in: tracks, query: "아이유", limit: 200)
-        XCTAssertEqual(koreanResult.matches.map { $0.id }, ["K-Pop/c.mp3"])
-
-        let davisResult = AudioPlayerStore.searchTracks(in: tracks, query: "davis", limit: 200)
-        XCTAssertEqual(davisResult.matches.map { $0.id }, ["Jazz/d.mp3"])
+        XCTAssertTrue(btsResult.matches.isEmpty)
+        XCTAssertTrue(AudioPlayerStore.searchTracks(in: tracks, query: "아이유", limit: 200).matches.isEmpty)
+        XCTAssertTrue(AudioPlayerStore.searchTracks(in: tracks, query: "davis", limit: 200).matches.isEmpty)
+        XCTAssertTrue(AudioPlayerStore.searchTracks(in: tracks, query: "k-pop", limit: 200).matches.isEmpty)
+        // 제목 매칭은 그대로 동작한다. (K-Pop/a.mp3 -> title "a")
+        XCTAssertEqual(AudioPlayerStore.searchTracks(in: tracks, query: "a", limit: 200).matches.map { $0.id }, ["K-Pop/a.mp3"])
 
         // 2) 가수별 그룹핑(대소문자 무시) 및 집계
         let grouped = AudioPlayerStore.groupTrackIdsByArtist(tracks)
@@ -730,10 +726,15 @@ final class SSDAudioiOSTests: XCTestCase {
         XCTAssertEqual(store.tracks(forArtist: "miles davis").map { $0.id }, ["Jazz/d.mp3"])
         XCTAssertTrue(store.tracks(forArtist: "없는 가수").isEmpty)
 
-        // 3) 가수 이름 검색 (대소문자 무시 + limit)
-        XCTAssertEqual(AudioPlayerStore.searchArtists(in: summaries, query: "bt", limit: 10).map { $0.name }, ["BTS"])
+        // 3) 가수 이름 검색 (대소문자 무시 + limit) — 검색 결과에서 가수 섹션을 담당
+        XCTAssertEqual(AudioPlayerStore.searchArtists(in: summaries, query: "bts", limit: 10).map { $0.name }, ["BTS"])
         XCTAssertTrue(AudioPlayerStore.searchArtists(in: summaries, query: "   ", limit: 10).isEmpty)
         XCTAssertTrue(AudioPlayerStore.searchArtists(in: summaries, query: "b", limit: 0).isEmpty)
+        XCTAssertEqual(AudioPlayerStore.searchArtists(in: summaries, query: "아이유", limit: 10).map { $0.name }, ["아이유"])
+
+        // 가수 폴더는 폴더 검색(searchFolders)에서 찾을 수 있다.
+        XCTAssertEqual(AudioPlayerStore.searchFolders(in: tree, query: "k-pop", limit: 50).map { $0.path }, ["K-Pop"])
+        XCTAssertEqual(AudioPlayerStore.searchFolders(in: tree, query: "jazz", limit: 50).map { $0.path }, ["Jazz"])
     }
 
     func testCachedTrackArtistBackwardCompatibility() throws {

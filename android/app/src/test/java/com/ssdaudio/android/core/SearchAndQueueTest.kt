@@ -74,39 +74,36 @@ class SearchAndQueueTest {
     }
 
     @Test
-    fun searchesTitleFolderAndNameWithLimitAndTruncatedFlag() {
+    fun searchesTrackTitleOnlyWithLimitAndTruncatedFlag() {
         val tracks = sampleTracks()
 
+        // 곡 검색(searchTracks)은 곡 제목(track.title)에만 반영한다.
         val titleResult = FolderTree.searchTracks(tracks, "blue", 200)
         assertEquals(listOf("Jazz/Ballad/Blue Moon.mp3"), titleResult.first.map { it.id })
         assertFalse(titleResult.second)
-
-        val folderResult = FolderTree.searchTracks(tracks, "jazz/ballad", 200)
-        assertEquals(
-            setOf("Jazz/Ballad/Blue Moon.mp3", "Jazz/Ballad/Autumn Leaves.flac"),
-            folderResult.first.map { it.id }.toSet()
-        )
-        assertFalse(folderResult.second)
 
         val koreanResult = FolderTree.searchTracks(tracks, "봄", 200)
         assertEquals(
             setOf("Classical/Piano/봄의 노래.mp3", "K-Pop/봄날.m4a"),
             koreanResult.first.map { it.id }.toSet()
         )
+        assertFalse(koreanResult.second)
 
-        val nameResult = FolderTree.searchTracks(tracks, ".flac", 200)
-        assertEquals(listOf("Jazz/Ballad/Autumn Leaves.flac"), nameResult.first.map { it.id })
+        // 폴더 경로·확장자명만 맞는 곡은 곡 섹션에 섞이지 않는다 (폴더는 searchFolders 가 담당).
+        assertTrue(FolderTree.searchTracks(tracks, "jazz/ballad", 200).first.isEmpty())
+        assertTrue(FolderTree.searchTracks(tracks, ".flac", 200).first.isEmpty())
+        assertTrue(FolderTree.searchTracks(tracks, "jazz", 200).first.isEmpty())
 
-        // limit 절단과 truncated 플래그
-        val limited = FolderTree.searchTracks(tracks, "jazz", 2)
+        // "n" 은 Blue Moon, Autumn Leaves, Sunny, Moonlight Sonata, RootSong 5곡의 제목에 들어간다.
+        val limited = FolderTree.searchTracks(tracks, "n", 2)
         assertEquals(
             listOf("Jazz/Ballad/Blue Moon.mp3", "Jazz/Ballad/Autumn Leaves.flac"),
             limited.first.map { it.id }
         )
         assertTrue(limited.second)
 
-        val exact = FolderTree.searchTracks(tracks, "jazz", 4)
-        assertEquals(4, exact.first.size)
+        val exact = FolderTree.searchTracks(tracks, "n", 5)
+        assertEquals(5, exact.first.size)
         assertFalse(exact.second)
 
         val none = FolderTree.searchTracks(tracks, "존재하지않는검색어", 200)

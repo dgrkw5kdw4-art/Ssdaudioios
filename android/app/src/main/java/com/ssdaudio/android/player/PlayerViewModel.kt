@@ -141,11 +141,25 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     private var playbackEntryGeneration = 0
     private var artworkJob: Job? = null
 
+    // 블루투스 이어버드·잠금화면의 다음/이전 곡 명령 브리지 핸들러
+    private val nextBridgeHandler: () -> Unit = {
+        viewModelScope.launch(Dispatchers.Main.immediate) { playNext() }
+    }
+    private val previousBridgeHandler: () -> Unit = {
+        viewModelScope.launch(Dispatchers.Main.immediate) { playPrevious() }
+    }
+
     init {
         loadSavedLibrary()
         startPositionTicker()
         connectController()
+        registerPlaybackCommandBridge()
         restoreSavedSSD(retryOnMountFailure = true)
+    }
+
+    private fun registerPlaybackCommandBridge() {
+        PlaybackCommandBridge.onNext = nextBridgeHandler
+        PlaybackCommandBridge.onPrevious = previousBridgeHandler
     }
 
     // ── MediaController 연결 ─────────────────────────────────────────────
@@ -1146,6 +1160,8 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         mountRetryJob?.cancel()
         tagIndexJob?.cancel()
         artworkJob?.cancel()
+        if (PlaybackCommandBridge.onNext === nextBridgeHandler) PlaybackCommandBridge.onNext = null
+        if (PlaybackCommandBridge.onPrevious === previousBridgeHandler) PlaybackCommandBridge.onPrevious = null
         controller?.removeListener(playerListener)
         controllerFuture?.let { MediaController.releaseFuture(it) }
         controller = null

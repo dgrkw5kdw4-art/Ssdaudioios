@@ -2,6 +2,7 @@ package com.ssdaudio.android.ui
 
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -42,13 +43,18 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.ssdaudio.android.core.RepeatMode
+import com.ssdaudio.android.core.TrackItem
 import com.ssdaudio.android.player.PlayerViewModel
 import java.util.Locale
 
 @Composable
-fun MiniPlayerBar(vm: PlayerViewModel) {
+fun MiniPlayerBar(
+    vm: PlayerViewModel,
+    onAddToPlaylist: (TrackItem) -> Unit = {}
+) {
     val duration = vm.durationMs
     var dragFraction by remember { mutableStateOf<Float?>(null) }
+    var showFullPlayer by remember { mutableStateOf(false) }
 
     val currentFraction = if (duration > 0) {
         (vm.positionMs.toFloat() / duration).coerceIn(0f, 1f)
@@ -104,50 +110,59 @@ fun MiniPlayerBar(vm: PlayerViewModel) {
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                val artwork = vm.currentArtwork
-                if (artwork != null) {
-                    Image(
-                        bitmap = artwork,
-                        contentDescription = "앨범 커버",
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier
-                            .size(44.dp)
-                            .clip(RoundedCornerShape(8.dp))
-                    )
-                } else {
-                    Box(
-                        modifier = Modifier
-                            .size(44.dp)
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(MaterialTheme.colorScheme.surfaceVariant),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.MusicNote,
-                            contentDescription = "앨범 커버 없음",
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(22.dp)
+                // 앨범커버·곡 제목 영역을 누르면 풀스크린 플레이어가 열린다.
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clickable { showFullPlayer = true }
+                        .padding(vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    val artwork = vm.currentArtwork
+                    if (artwork != null) {
+                        Image(
+                            bitmap = artwork,
+                            contentDescription = "앨범 커버",
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .size(44.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                        )
+                    } else {
+                        Box(
+                            modifier = Modifier
+                                .size(44.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(MaterialTheme.colorScheme.surfaceVariant),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.MusicNote,
+                                contentDescription = "앨범 커버 없음",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(22.dp)
+                            )
+                        }
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    Column {
+                        Text(
+                            text = vm.currentTrack?.title ?: "재생 중인 곡 없음",
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = vm.currentTrack?.let { t ->
+                                if (!t.artist.isNullOrBlank()) t.artist else t.folderPath
+                            } ?: "SSD Audio",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
-                }
-                Spacer(Modifier.width(8.dp))
-                Column(Modifier.weight(1f)) {
-                    Text(
-                        text = vm.currentTrack?.title ?: "재생 중인 곡 없음",
-                        style = MaterialTheme.typography.bodyMedium,
-                        fontWeight = FontWeight.Medium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Text(
-                        text = vm.currentTrack?.let { t ->
-                            if (!t.artist.isNullOrBlank()) t.artist else t.folderPath
-                        } ?: "SSD Audio",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
                 }
 
                 IconButton(onClick = { vm.toggleShuffle() }, modifier = Modifier.size(34.dp)) {
@@ -195,9 +210,20 @@ fun MiniPlayerBar(vm: PlayerViewModel) {
             }
         }
     }
+
+    if (showFullPlayer) {
+        FullPlayerSheet(
+            vm = vm,
+            onDismiss = { showFullPlayer = false },
+            onAddToPlaylist = { track ->
+                showFullPlayer = false
+                onAddToPlaylist(track)
+            }
+        )
+    }
 }
 
-private fun formatTime(ms: Long): String {
+internal fun formatTime(ms: Long): String {
     val totalSeconds = (ms / 1000L).coerceAtLeast(0L)
     val minutes = totalSeconds / 60L
     val seconds = totalSeconds % 60L

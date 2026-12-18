@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.MusicNote
@@ -92,6 +93,8 @@ fun AppRoot(vm: PlayerViewModel) {
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
     var playlistTargetTrack by remember { mutableStateOf<TrackItem?>(null) }
     var showSkippedFiles by remember { mutableStateOf(false) }
+    // 불량 파일 공지 배너: 새 불량 건수가 생기면 다시 보인다.
+    var dismissedNoticeCount by remember { mutableIntStateOf(-1) }
 
     val tabs = remember {
         listOf(
@@ -110,13 +113,20 @@ fun AppRoot(vm: PlayerViewModel) {
                 onShowSkippedFiles = { showSkippedFiles = true }
             )
         },
-        bottomBar = { MiniPlayerBar(vm) }
+        bottomBar = { MiniPlayerBar(vm, onAddToPlaylist = { playlistTargetTrack = it }) }
     ) { innerPadding ->
         Column(
             modifier = Modifier
                 .padding(innerPadding)
                 .fillMaxSize()
         ) {
+            if (vm.skippedFiles.isNotEmpty() && dismissedNoticeCount != vm.skippedFiles.size) {
+                SkippedFilesBanner(
+                    count = vm.skippedFiles.size,
+                    onShowPaths = { showSkippedFiles = true },
+                    onDismiss = { dismissedNoticeCount = vm.skippedFiles.size }
+                )
+            }
             TabRow(
                 selectedTabIndex = selectedTab,
                 containerColor = MaterialTheme.colorScheme.surface
@@ -241,6 +251,47 @@ private fun TopStatusBar(
                 )
             ) {
                 Text("폴더 연결", fontSize = 12.sp)
+            }
+        }
+    }
+}
+
+@Composable
+private fun SkippedFilesBanner(count: Int, onShowPaths: () -> Unit, onDismiss: () -> Unit) {
+    Surface(color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.92f)) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(
+                Icons.Filled.Warning,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onErrorContainer,
+                modifier = Modifier.size(18.dp)
+            )
+            Spacer(Modifier.width(8.dp))
+            Text(
+                "불량 파일 ${count}건을 건너뛰었습니다",
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.onErrorContainer,
+                modifier = Modifier.weight(1f)
+            )
+            TextButton(onClick = onShowPaths) {
+                Text(
+                    "경로 확인",
+                    color = MaterialTheme.colorScheme.onErrorContainer,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+            IconButton(onClick = onDismiss, modifier = Modifier.size(28.dp)) {
+                Icon(
+                    Icons.Filled.Close,
+                    contentDescription = "공지 닫기",
+                    tint = MaterialTheme.colorScheme.onErrorContainer,
+                    modifier = Modifier.size(16.dp)
+                )
             }
         }
     }

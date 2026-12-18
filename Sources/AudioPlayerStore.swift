@@ -338,8 +338,9 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
         }
     }
 
-    /// 제목·아티스트·폴더 경로·파일 이름에서 검색어를 찾는다. (대소문자·로캘 표준 비교)
-    /// 화면 검색과 단위 테스트가 같은 구현을 사용하도록 여기서 공유한다.
+    /// 곡 제목(track.title, 확장자를 뗀 파일명)에서만 검색어를 찾는다. (대소문자·로캘 표준 비교)
+    /// 아티스트·폴더 매칭은 각각 searchArtists / searchFolders 가 담당하며, 폴더 경로·아티스트명에만
+    /// 검색어가 있는 곡은 곡 검색 결과에 섞이지 않는다.
     nonisolated static func searchTracks(
         in tracks: [TrackItem],
         query rawQuery: String,
@@ -352,10 +353,7 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
         matches.reserveCapacity(min(limit, 64))
         var truncated = false
         for track in tracks {
-            if track.title.localizedStandardContains(query)
-                || track.folderPath.localizedStandardContains(query)
-                || track.name.localizedStandardContains(query)
-                || (track.artist?.localizedStandardContains(query) ?? false) {
+            if track.title.localizedStandardContains(query) {
                 if matches.count >= limit {
                     truncated = true
                     break
@@ -1751,6 +1749,12 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
     // MARK: - Lock Screen Controls
     private func setupRemoteCommands() {
         let rc = MPRemoteCommandCenter.shared()
+        rc.playCommand.isEnabled = true
+        rc.pauseCommand.isEnabled = true
+        rc.togglePlayPauseCommand.isEnabled = true
+        rc.nextTrackCommand.isEnabled = true
+        rc.previousTrackCommand.isEnabled = true
+        rc.changePlaybackPositionCommand.isEnabled = true
         rc.playCommand.addTarget { [weak self] _ in
             Task { @MainActor in self?.togglePlayPause() }
             return .success
@@ -1759,12 +1763,24 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
             Task { @MainActor in self?.togglePlayPause() }
             return .success
         }
+        // 블루투스 이어버드/헤드셋의 재생·일시정지 버튼(토글)도 항상 동작하게 한다.
+        rc.togglePlayPauseCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.togglePlayPause() }
+            return .success
+        }
+        // 블루투스 이어버드 터치(다음/이전 곡)가 항상 현재 큐의 다음/이전 곡으로 이동하게 한다.
         rc.nextTrackCommand.addTarget { [weak self] _ in
             Task { @MainActor in self?.playNext() }
             return .success
         }
         rc.previousTrackCommand.addTarget { [weak self] _ in
             Task { @MainActor in self?.playPrevious() }
+            return .success
+        }
+        rc.changePlaybackPositionCommand.addTarget { [weak self] event in
+            if let posEvent = event as? MPChangePlaybackPositionCommandEvent {
+                Task { @MainActor in self?.seek(to: posEvent.positionTime) }
+            }
             return .success
         }
     }

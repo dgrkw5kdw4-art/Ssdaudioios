@@ -114,7 +114,7 @@ fun FoldersTab(vm: PlayerViewModel, onAddToPlaylist: (TrackItem) -> Unit) {
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 12.dp, vertical = 8.dp),
-                placeholder = { Text("곡 제목·가수·폴더 검색", style = MaterialTheme.typography.bodyMedium) },
+                placeholder = { Text("가수·폴더·곡 제목 검색", style = MaterialTheme.typography.bodyMedium) },
                 leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
                 trailingIcon = {
                     if (searchText.isNotEmpty()) {
@@ -191,20 +191,21 @@ private fun SearchResults(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(bottom = 16.dp)
     ) {
-        if (folders.isNotEmpty()) {
-            item(key = "folder-header") {
-                SectionHeader("폴더 (${folders.size}개)")
-            }
-            items(items = folders, key = { "folder-${it.path}" }) { node ->
-                FolderNodeRow(node = node, onClick = { onOpenFolder(node) })
-            }
-        }
+        // 표시 순서: ① 아티스트(가수) → ② 매칭 폴더 → ③ 곡 제목 검색 결과
         if (artists.isNotEmpty()) {
             item(key = "artist-header") {
                 SectionHeader("가수 (${artists.size})")
             }
             items(items = artists, key = { "artist-${it.key}" }) { artist ->
                 ArtistRow(artist = artist, onClick = { onOpenArtist(artist.name) })
+            }
+        }
+        if (folders.isNotEmpty()) {
+            item(key = "folder-header") {
+                SectionHeader("폴더 (${folders.size}개)")
+            }
+            items(items = folders, key = { "folder-${it.path}" }) { node ->
+                FolderNodeRow(node = node, onClick = { onOpenFolder(node) })
             }
         }
         item(key = "search-header") {

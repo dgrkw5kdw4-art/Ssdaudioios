@@ -63,7 +63,9 @@ object FolderTree {
     }
 
     /**
-     * 제목·아티스트·폴더 경로·파일 이름에서 검색어를 찾는다. (대소문자 무시)
+     * 곡 제목(track.title, 확장자를 뗀 파일명)에서만 검색어를 찾는다. (대소문자 무시)
+     * 아티스트·폴더 매칭은 각각 [ArtistIndex.searchArtists], [searchFolders] 가 담당하며,
+     * 폴더 경로·아티스트명에만 검색어가 있는 곡은 곡 검색 결과에 섞이지 않는다.
      * 결과는 최대 [limit] 곡으로 제한하고, 잘렸는지 여부를 함께 돌려준다.
      */
     fun searchTracks(
@@ -77,11 +79,7 @@ object FolderTree {
         val matches = ArrayList<TrackItem>(minOf(limit, 64))
         var truncated = false
         for (track in tracks) {
-            if (track.title.contains(query, ignoreCase = true) ||
-                track.folderPath.contains(query, ignoreCase = true) ||
-                track.name.contains(query, ignoreCase = true) ||
-                track.artist?.contains(query, ignoreCase = true) == true
-            ) {
+            if (track.title.contains(query, ignoreCase = true)) {
                 if (matches.size >= limit) {
                     truncated = true
                     break

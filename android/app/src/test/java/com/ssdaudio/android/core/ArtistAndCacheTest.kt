@@ -45,7 +45,7 @@ class ArtistAndCacheTest {
     }
 
     @Test
-    fun searchTracksMatchesArtistCaseInsensitively() {
+    fun searchTracksMatchesTitleOnlyAndArtistsAreFoundSeparately() {
         val tracks = listOf(
             makeTrack("K-Pop/a.mp3", "K-Pop", artist = "BTS"),
             makeTrack("K-Pop/b.mp3", "K-Pop", artist = "아이유"),
@@ -53,20 +53,24 @@ class ArtistAndCacheTest {
             makeTrack("Jazz/d.mp3", "Jazz", artist = null)
         )
 
-        val bts = FolderTree.searchTracks(tracks, "bts", 200)
-        assertEquals(listOf("K-Pop/a.mp3"), bts.first.map { it.id })
-        assertFalse(bts.second)
+        // 곡 검색(searchTracks)은 제목에만 반영: 아티스트명·폴더 경로만 맞는 곡은 곡 섹션에 섞이지 않는다.
+        assertTrue(FolderTree.searchTracks(tracks, "bts", 200).first.isEmpty())
+        assertTrue(FolderTree.searchTracks(tracks, "아이유", 200).first.isEmpty())
+        assertTrue(FolderTree.searchTracks(tracks, "davis", 200).first.isEmpty())
+        assertTrue(FolderTree.searchTracks(tracks, "k-pop", 200).first.isEmpty())
+        // 제목 매칭은 그대로 동작한다.
+        assertEquals(listOf("K-Pop/a.mp3"), FolderTree.searchTracks(tracks, "a", 200).first.map { it.id })
 
-        val korean = FolderTree.searchTracks(tracks, "아이유", 200)
-        assertEquals(listOf("K-Pop/b.mp3"), korean.first.map { it.id })
+        // 아티스트는 이름 검색(searchArtists)과 가수 폴더 검색(searchFolders)으로 먼저 찾는다.
+        val grouping = ArtistIndex.groupTracks(tracks)
+        val summaries = ArtistIndex.summaries(grouping.idsByKey, grouping.nameByKey)
+        assertEquals(listOf("BTS"), ArtistIndex.searchArtists(summaries, "bts", 10).map { it.name })
+        assertEquals(listOf("아이유"), ArtistIndex.searchArtists(summaries, "아이유", 10).map { it.name })
 
-        // 가수 + 파일명/제목 어느 쪽으로도 매칭된다.
-        val davis = FolderTree.searchTracks(tracks, "davis", 200)
-        assertEquals(listOf("Jazz/c.mp3"), davis.first.map { it.id })
+        val tree = FolderTree.buildFolderTree(FolderTree.groupTracksByFolder(tracks))
+        assertEquals(listOf("K-Pop"), FolderTree.searchFolders(tree, "k-pop", 50).map { it.path })
 
-        // artist 가 null 인 곡이 섞여 있어도 안전하다.
-        val none = FolderTree.searchTracks(tracks, "존재하지않음", 200)
-        assertTrue(none.first.isEmpty())
+        assertTrue(FolderTree.searchTracks(tracks, "존재하지않음", 200).first.isEmpty())
     }
 
     @Test

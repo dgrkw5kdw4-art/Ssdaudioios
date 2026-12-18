@@ -8,6 +8,7 @@ struct ContentView: View {
     @State private var newPlaylistName = ""
     @State private var playlistTargetTrack: TrackItem?
     @State private var showSkippedFiles = false
+    @State private var dismissedNoticeCount = 0
 
     var body: some View {
         VStack(spacing: 0) {
@@ -69,6 +70,34 @@ struct ContentView: View {
             .padding(.horizontal)
             .padding(.vertical, 8)
             .background(Color(.secondarySystemBackground).opacity(0.6))
+
+            // 불량 파일 공지 배너: 스캔·재생 중 불량 파일이 발견되면 눈에 띄게 안내한다.
+            if !store.skippedFiles.isEmpty && dismissedNoticeCount != store.skippedFiles.count {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundColor(.orange)
+                    Text("불량 파일 \(store.skippedFiles.count)건을 건너뛰었습니다")
+                        .font(.caption.weight(.semibold))
+                        .lineLimit(1)
+                    Spacer()
+                    Button("경로 확인") {
+                        showSkippedFiles = true
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    Button {
+                        dismissedNoticeCount = store.skippedFiles.count
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.caption2)
+                    }
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel("불량 파일 공지 닫기")
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(Color.orange.opacity(0.18))
+            }
 
             // 메인 탭
             TabView {
@@ -139,7 +168,7 @@ struct FolderBrowserView: View {
                     browseSections
                 }
             }
-            .searchable(text: $searchText, placement: .navigationBarDrawer(displayMode: .always), prompt: "곡 제목·가수·폴더 검색")
+            .searchable(text: $searchText, placement: .navigationBarDrawer(displayMode: .always), prompt: "가수·폴더·곡 제목 검색")
             .navigationTitle(store.connectedRootName ?? "폴더 탐색")
             .onChange(of: searchText) { newValue in
                 scheduleSearch(newValue)
@@ -218,14 +247,7 @@ struct FolderBrowserView: View {
 
     @ViewBuilder
     private var searchSection: some View {
-        if !searchFolderResults.isEmpty {
-            Section("폴더 (\(searchFolderResults.count)개)") {
-                ForEach(searchFolderResults) { node in
-                    FolderNodeRow(node: node, onAddPlaylist: onAddPlaylist)
-                }
-            }
-        }
-
+        // 표시 순서: ① 아티스트(가수) → ② 매칭 폴더 → ③ 곡 제목 검색 결과
         if !searchArtistResults.isEmpty {
             Section("가수 (\(searchArtistResults.count))") {
                 ForEach(searchArtistResults) { artist in
@@ -243,6 +265,14 @@ struct FolderBrowserView: View {
                                 .foregroundColor(.secondary)
                         }
                     }
+                }
+            }
+        }
+
+        if !searchFolderResults.isEmpty {
+            Section("폴더 (\(searchFolderResults.count)개)") {
+                ForEach(searchFolderResults) { node in
+                    FolderNodeRow(node: node, onAddPlaylist: onAddPlaylist)
                 }
             }
         }
@@ -826,6 +856,7 @@ struct AddToPlaylistSheet: View {
 
 struct MiniPlayerBar: View {
     @EnvironmentObject private var store: AudioPlayerStore
+    @State private var showFullPlayer = false
 
     private var miniPlayerSubtitle: String {
         if let track = store.currentTrack {
@@ -847,18 +878,28 @@ struct MiniPlayerBar: View {
             .tint(.indigo)
 
             HStack {
-                ArtworkThumbnail(image: store.currentArtwork, size: 44)
-                    .padding(.trailing, 6)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(store.currentTrack?.title ?? "재생 중인 곡 없음")
-                        .font(.subheadline.weight(.medium))
-                        .lineLimit(1)
-                    Text(miniPlayerSubtitle)
-                        .font(.caption2)
-                        .foregroundColor(.secondary)
-                        .lineLimit(1)
+                // 앨범커버·제목 영역을 탭하면 풀스크린 플레이어가 열린다.
+                Button {
+                    showFullPlayer = true
+                } label: {
+                    HStack(spacing: 6) {
+                        ArtworkThumbnail(image: store.currentArtwork, size: 44)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(store.currentTrack?.title ?? "재생 중인 곡 없음")
+                                .font(.subheadline.weight(.medium))
+                                .foregroundColor(.primary)
+                                .lineLimit(1)
+                            Text(miniPlayerSubtitle)
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                                .lineLimit(1)
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .contentShape(Rectangle())
                 }
-                Spacer()
+                .buttonStyle(.plain)
+                .accessibilityLabel("풀스크린 플레이어 열기")
                 Button { store.toggleShuffle() } label: {
                     Image(systemName: "shuffle")
                         .foregroundColor(store.shuffle ? .indigo : .secondary)
@@ -885,6 +926,235 @@ struct MiniPlayerBar: View {
         .padding(.horizontal)
         .padding(.bottom, 8)
         .background(Color(.secondarySystemBackground).opacity(0.95))
+        .fullScreenCover(isPresented: $showFullPlayer) {
+            FullPlayerView()
+        }
+    }
+}
+
+// MARK: - 풀스크린 플레이어
+
+struct FullPlayerView: View {
+    @EnvironmentObject private var store: AudioPlayerStore
+    @Environment(\.dismiss) private var dismiss
+    @State private var showLyrics = false
+    @State private var playlistTargetTrack: TrackItem?
+
+    var body: some View {
+        ZStack {
+            LinearGradient(
+                colors: [Color(.systemBackground), Color.indigo.opacity(0.18)],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            .ignoresSafeArea()
+
+            VStack(spacing: 0) {
+                HStack {
+                    Button {
+                        dismiss()
+                    } label: {
+                        Image(systemName: "chevron.down")
+                            .font(.title3.weight(.semibold))
+                            .padding(8)
+                    }
+                    .accessibilityLabel("플레이어 닫기")
+                    Spacer()
+                    Text("재생 중")
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(.secondary)
+                    Spacer()
+                    Color.clear.frame(width: 36, height: 36)
+                }
+                .padding(.horizontal, 10)
+                .padding(.top, 6)
+
+                if let track = store.currentTrack {
+                    ScrollView {
+                        VStack(spacing: 14) {
+                            // 큰 앨범 커버 (없으면 음표 플레이스홀더)
+                            if let artwork = store.currentArtwork {
+                                Image(uiImage: artwork)
+                                    .resizable()
+                                    .scaledToFill()
+                                    .frame(width: 280, height: 280)
+                                    .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+                                    .shadow(radius: 12)
+                            } else {
+                                RoundedRectangle(cornerRadius: 22, style: .continuous)
+                                    .fill(Color(.secondarySystemBackground))
+                                    .frame(width: 280, height: 280)
+                                    .overlay(
+                                        Image(systemName: "music.note")
+                                            .font(.system(size: 84))
+                                            .foregroundColor(.secondary)
+                                    )
+                            }
+
+                            VStack(spacing: 4) {
+                                Text(track.title)
+                                    .font(.title2.weight(.bold))
+                                    .multilineTextAlignment(.center)
+                                    .lineLimit(2)
+                                Text(track.artist ?? "알 수 없는 가수")
+                                    .font(.subheadline)
+                                    .foregroundColor(.secondary)
+                                    .lineLimit(1)
+                                Text(track.folderPath)
+                                    .font(.caption2)
+                                    .foregroundColor(.secondary)
+                                    .lineLimit(1)
+                            }
+
+                            // 시크바 + 현재/전체 시간
+                            VStack(spacing: 2) {
+                                Slider(
+                                    value: Binding(
+                                        get: { store.duration > 0 ? store.currentTime / store.duration : 0 },
+                                        set: { store.seek(to: $0 * store.duration) }
+                                    ),
+                                    in: 0...1
+                                )
+                                .tint(.indigo)
+                                HStack {
+                                    Text(Self.formatTime(store.currentTime))
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundColor(.secondary)
+                                    Spacer()
+                                    Text(Self.formatTime(store.duration))
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundColor(.secondary)
+                                }
+                            }
+
+                            // 큰 컨트롤 버튼: 셔플 · 이전 · 재생/일시정지 · 다음 · 반복
+                            HStack(spacing: 18) {
+                                Button { store.toggleShuffle() } label: {
+                                    Image(systemName: "shuffle")
+                                        .font(.title3)
+                                        .foregroundColor(store.shuffle ? .indigo : .secondary)
+                                        .frame(width: 44, height: 44)
+                                }
+                                .accessibilityLabel(store.shuffle ? "셔플 끄기" : "셔플 켜기")
+                                Button { store.playPrevious() } label: {
+                                    Image(systemName: "backward.fill")
+                                        .font(.title2)
+                                        .frame(width: 48, height: 48)
+                                }
+                                .accessibilityLabel("이전 곡")
+                                Button { store.togglePlayPause() } label: {
+                                    Image(systemName: store.isPlaying ? "pause.circle.fill" : "play.circle.fill")
+                                        .font(.system(size: 64))
+                                }
+                                .accessibilityLabel(store.isPlaying ? "일시정지" : "재생")
+                                Button { store.playNext() } label: {
+                                    Image(systemName: "forward.fill")
+                                        .font(.title2)
+                                        .frame(width: 48, height: 48)
+                                }
+                                .accessibilityLabel("다음 곡")
+                                Button { store.cycleRepeat() } label: {
+                                    Image(systemName: store.repeatMode == .one ? "repeat.1" : "repeat")
+                                        .font(.title3)
+                                        .foregroundColor(store.repeatMode == .off ? .secondary : .indigo)
+                                        .frame(width: 44, height: 44)
+                                }
+                                .accessibilityLabel("반복 모드")
+                            }
+                            .buttonStyle(.borderless)
+
+                            // 즐겨찾기(♥) · 플레이리스트 담기(+) · 가사 보기
+                            HStack(spacing: 36) {
+                                let isFav = store.favorites.contains(track.id)
+                                Button { store.toggleFavorite(track.id) } label: {
+                                    Image(systemName: isFav ? "heart.fill" : "heart")
+                                        .font(.title3)
+                                        .foregroundColor(isFav ? .pink : .secondary)
+                                }
+                                .accessibilityLabel(isFav ? "즐겨찾기 해제" : "즐겨찾기")
+                                Button {
+                                    playlistTargetTrack = track
+                                } label: {
+                                    Image(systemName: "plus.circle")
+                                        .font(.title3)
+                                        .foregroundColor(.secondary)
+                                }
+                                .accessibilityLabel("플레이리스트에 담기")
+                                Button {
+                                    showLyrics.toggle()
+                                } label: {
+                                    Image(systemName: "quote.bubble")
+                                        .font(.title3)
+                                        .foregroundColor(showLyrics ? .indigo : .secondary)
+                                }
+                                .accessibilityLabel(showLyrics ? "가사 닫기" : "가사 보기")
+                            }
+                            .buttonStyle(.borderless)
+
+                            if showLyrics {
+                                lyricsPreview(track: track)
+                            }
+                        }
+                        .padding(.horizontal, 20)
+                        .padding(.bottom, 24)
+                    }
+                } else {
+                    Spacer()
+                    Text("재생 중인 곡이 없습니다.")
+                        .foregroundColor(.secondary)
+                    Spacer()
+                }
+            }
+        }
+        .sheet(item: $playlistTargetTrack) { track in
+            AddToPlaylistSheet(track: track)
+        }
+    }
+
+    @ViewBuilder
+    private func lyricsPreview(track: TrackItem) -> some View {
+        if track.lrcLines.isEmpty {
+            Text("이 곡과 매칭되는 가사가 없습니다.")
+                .font(.footnote)
+                .foregroundColor(.secondary)
+                .padding(.vertical, 10)
+        } else {
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(spacing: 10) {
+                        ForEach(Array(track.lrcLines.enumerated()), id: \.element.id) { idx, line in
+                            let active = idx == store.activeLyricIndex
+                            Text(line.text)
+                                .font(.system(size: active ? 18 : 15, weight: active ? .bold : .medium))
+                                .foregroundColor(active ? .primary : .secondary.opacity(0.7))
+                                .multilineTextAlignment(.center)
+                                .frame(maxWidth: .infinity)
+                                .id(idx)
+                                .onTapGesture {
+                                    let off = store.lrcOffsets[track.id] ?? 0
+                                    store.seek(to: max(0, line.time - off))
+                                }
+                        }
+                    }
+                    .padding(.vertical, 8)
+                }
+                .frame(maxHeight: 220)
+                .onChange(of: store.activeLyricIndex) { newIdx in
+                    if newIdx >= 0 {
+                        withAnimation(.easeInOut(duration: 0.25)) {
+                            proxy.scrollTo(newIdx, anchor: .center)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private static func formatTime(_ time: TimeInterval) -> String {
+        let total = max(0, Int(time.rounded(.down)))
+        let minutes = total / 60
+        let seconds = total % 60
+        return String(format: "%d:%02d", minutes, seconds)
     }
 }
 
