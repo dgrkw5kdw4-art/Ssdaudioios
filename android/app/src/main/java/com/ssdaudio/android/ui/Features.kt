@@ -44,6 +44,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -197,6 +198,56 @@ fun SsdSyncCard(vm: PlayerViewModel, modifier: Modifier = Modifier) {
                 ) {
                     Text("SSD에서 불러오기", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                 }
+            }
+
+            // ── SSD 공용 라이브러리 인덱스 (SSDAudio_index.json) ──────────────
+            // 전체 곡 인덱스를 SSD 루트에 저장해 두면 아이폰은 폴더 스캔 없이 이 파일 하나만 읽어 바로 뜬다.
+            Spacer(Modifier.height(12.dp))
+            HorizontalDivider(color = HifiBorder, thickness = 1.dp)
+            Spacer(Modifier.height(10.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    "SSDAudio_index.json",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = HifiMuted,
+                    modifier = Modifier.weight(1f)
+                )
+                Text(
+                    "전체 곡 인덱스",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = HifiMuted
+                )
+            }
+            Spacer(Modifier.height(2.dp))
+            Text(
+                "전체 곡 목록을 SSD에 저장해 아이폰에서 폴더 스캔 없이 1초 만에 불러옵니다.",
+                style = MaterialTheme.typography.labelSmall,
+                color = HifiMuted
+            )
+            Spacer(Modifier.height(4.dp))
+            Text(
+                "인덱스: " +
+                    (if (vm.lastIndexTrackCount > 0) "${vm.lastIndexTrackCount}곡 · " else "") +
+                    formatSyncTime(vm.lastIndexSaveAt),
+                style = MaterialTheme.typography.labelSmall,
+                color = ChampagneSoft
+            )
+            vm.ssdIndexMessage?.let { message ->
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    message,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = ChampagneGold
+                )
+            }
+            Spacer(Modifier.height(10.dp))
+            Button(
+                onClick = { vm.saveIndexToSSD() },
+                enabled = vm.connectedRootName != null && vm.tracks.isNotEmpty(),
+                modifier = Modifier.fillMaxWidth(),
+                contentPadding = PaddingValues(vertical = 8.dp)
+            ) {
+                Text("인덱스 SSD 저장", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
             }
         }
     }

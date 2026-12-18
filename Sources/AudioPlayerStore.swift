@@ -100,6 +100,17 @@ struct PreparedLibrary {
     let artistNameByKey: [String: String]
 }
 
+/// SSD 공용 인덱스(`SSDAudio_index.json`)에서 복원한 라이브러리 묶음.
+/// 재귀 폴더 스캔 없이 인덱스 파일 1개만 읽어 만든다.
+struct RestoredSSDIndexLibrary {
+    let tracks: [TrackItem]
+    let prepared: PreparedLibrary
+    let cachedTracks: [CachedTrack]
+    let skipped: [SkippedFile]
+    let checkedIds: Set<String>
+    let folderMtimes: [String: Double]
+}
+
 @MainActor
 final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate {
     @Published var tracks: [TrackItem] = []
@@ -133,6 +144,13 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
     @Published var lastLibrarySyncAt: Date?
     @Published var librarySyncNotice: String?
 
+    // ── SSD 공용 라이브러리 인덱스 (SSDAudio_index.json) ───────────────────
+    /// 마지막으로 SSD 인덱스를 저장(또는 불러온) 시각
+    @Published var lastIndexSaveAt: Date?
+    /// SSD 인덱스에 들어 있던 곡 수
+    @Published var lastIndexTrackCount: Int?
+    @Published var ssdIndexNotice: String?
+
     private var localLibraryUpdatedAt: Double = 0
     private var ssdReadOnly: Bool = false
     private var autoSyncTask: Task<Void, Never>?
@@ -144,6 +162,7 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
     static let crossfadeSecondsKey = "ssd_audio_crossfade_seconds_v1"
     static let lastSyncKey = "ssd_audio_last_sync_v1"
     static let libraryUpdatedKey = "ssd_audio_library_updated_v1"
+    static let lastIndexSaveKey = "ssd_audio_last_index_save_v1"
     /// 음량 평준화 시 안정화 기본 볼륨 (0.85~1.0 범위)
     static let normalizedBaseVolume: Float = 0.90
 
@@ -570,8 +589,9 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
         do {
             try bookmarkManager.saveBookmark(for: url)
             mountRetryScheduled = false
-            // 새 폴더를 고른 경우에는 그 폴더의 실제 내용으로 다시 스캔한다.
-            connectAndScan(url: url, forceRescan: true, fullScan: true)
+            // 새 폴더를 고른 경우: SSD 루트에 SSDAudio_index.json 이 있으면 재귀 스캔 없이 바로 불러온다.
+            // 인덱스가 없으면 증분/전체 스캔으로 넘어간다.
+            connectAndScan(url: url, forceRescan: true, fullScan: false)
         } catch {
             statusMessage = "폴더 북마크 저장 실패: \(error.localizedDescription)"
         }
@@ -673,6 +693,25 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
                 return
             }
 
+            // 1.5) SSD 공용 인덱스(SSDAudio_index.json) 우선:
+            //      SSD 루트에 인덱스가 있으면 재귀 폴더 스캔을 건너뛰고 인덱스 파일 1개만 읽어 즉시 복원한다.
+            //      (아이폰에서 수십만 곡 폴더를 스캔하다 멈추는 문제를 피한다. 실제 폴더 스캔은 '전체 재스캔'만 수행)
+            if !fullScan, let ssdIndex = SSDIndexSync.read(from: url), !ssdIndex.tracks.isEmpty {
+                let restored = Self.buildLibrary(fromSSDIndex: ssdIndex, rootURL: url)
+                Self.saveIndexCache(
+                    restored.cachedTracks,
+                    rootPath: rootPath,
+                    rootName: url.lastPathComponent,
+                    skippedFiles: restored.skipped,
+                    folderMtimes: restored.folderMtimes
+                )
+                await MainActor.run { [weak self] in
+                    guard let self, self.scanGeneration == generation else { return }
+                    self.applySSDIndexLibrary(restored, index: ssdIndex, rootURL: url)
+                }
+                return
+            }
+
             // 2) 증분 재스캔: 재스캔 요청이고 기존 캐시가 있으면 폴더 수정 시각이 바뀐 폴더만 다시 읽는다.
             if !fullScan, let previousCache = Self.loadIndexCache(rootURL: url), !previousCache.tracks.isEmpty {
                 await MainActor.run { [weak self] in
@@ -725,6 +764,15 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
                         rootName: url.lastPathComponent,
                         skippedFiles: skipped,
                         folderMtimes: mtimes
+                    )
+                    // 스캔 완료 시 SSD 공용 인덱스도 갱신한다. (쓰기 불가·읽기 전용이면 조용히 건너뜀)
+                    await self?.writeSSDIndexAfterScan(
+                        tracks: incTracks,
+                        skipped: skipped,
+                        folderMtimes: mtimes,
+                        rootURL: url,
+                        rootPath: rootPath,
+                        generation: generation
                     )
                     return
                 }
@@ -784,9 +832,175 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
                 skippedFiles: skipped,
                 folderMtimes: mtimes
             )
+            // 5) 전체 스캔 완료 시 SSD 공용 인덱스도 갱신 (쓰기 가능한 SSD 일 때만)
+            await self?.writeSSDIndexAfterScan(
+                tracks: scannedTracks,
+                skipped: skipped,
+                folderMtimes: mtimes,
+                rootURL: url,
+                rootPath: rootPath,
+                generation: generation
+            )
         }
 
         return true
+    }
+
+    /// SSD 공용 인덱스에서 라이브러리를 복원한다. (순수 함수 — 백그라운드·테스트에서 안전 호출)
+    nonisolated static func buildLibrary(fromSSDIndex index: SSDIndexFile, rootURL: URL) -> RestoredSSDIndexLibrary {
+        let tracks = SSDIndexSync.restoreTracks(index, rootURL: rootURL)
+        let byFolder = groupTracksByFolder(tracks)
+        let tree = buildFolderTree(tracksByFolder: byFolder)
+        let prepared = prepareLibrary(tracks: tracks, byFolder: byFolder, tree: tree)
+        var checkedIds = Set<String>()
+        checkedIds.reserveCapacity(index.tracks.count)
+        for t in index.tracks where t.artist != nil {
+            checkedIds.insert(t.id)
+        }
+        return RestoredSSDIndexLibrary(
+            tracks: tracks,
+            prepared: prepared,
+            cachedTracks: SSDIndexSync.cachedTracks(from: index),
+            skipped: SSDIndexSync.skippedFiles(from: index),
+            checkedIds: checkedIds,
+            folderMtimes: index.folderMtimes
+        )
+    }
+
+    /// SSD 공용 인덱스에서 복원한 라이브러리를 메인 스레드에 적용한다.
+    private func applySSDIndexLibrary(_ restored: RestoredSSDIndexLibrary, index: SSDIndexFile, rootURL: URL) {
+        applyPreparedLibrary(restored.prepared, tagCheckedIds: restored.checkedIds)
+        skippedFiles = restored.skipped
+        currentFolderMtimes = restored.folderMtimes
+        cacheShownRootPath = rootURL.path
+        isScanning = false
+        var status = "\(rootURL.lastPathComponent) SSD 인덱스(\(restored.tracks.count)곡) 불러옴 — 스캔 생략"
+        if !restored.skipped.isEmpty {
+            status += " · 불량 \(restored.skipped.count)건 스킵"
+        }
+        statusMessage = status
+        lastIndexTrackCount = restored.tracks.count
+        if index.updatedAt > 0 {
+            lastIndexSaveAt = Date(timeIntervalSince1970: index.updatedAt)
+            UserDefaults.standard.set(index.updatedAt, forKey: Self.lastIndexSaveKey)
+        }
+        ssdIndexNotice = "SSD 인덱스 \(restored.tracks.count)곡 불러옴 (스캔 생략)"
+        startBackgroundArtistIndexing()
+        autoSyncLibraryFromSSD(rootURL: rootURL)
+    }
+
+    /// 스캔이 끝난 백그라운드 작업에서 SSD 공용 인덱스를 SSD 루트에 저장한다.
+    /// 읽기 전용 SSD 등으로 쓸 수 없으면 예외 없이 건너뛰고 안내만 남긴다.
+    private nonisolated func writeSSDIndexAfterScan(
+        tracks: [TrackItem],
+        skipped: [SkippedFile],
+        folderMtimes: [String: Double],
+        rootURL: URL,
+        rootPath: String,
+        generation: Int
+    ) async {
+        let now = Date().timeIntervalSince1970
+        let indexFile = SSDIndexSync.makeFile(
+            tracks: tracks,
+            skipped: skipped,
+            folderMtimes: folderMtimes,
+            rootPath: rootPath,
+            updatedAt: now
+        )
+        let ok = SSDIndexSync.write(indexFile, to: rootURL)
+        let count = tracks.count
+        await MainActor.run { [weak self] in
+            guard let self, self.scanGeneration == generation else { return }
+            self.recordIndexSaved(ok: ok, count: count, updatedAt: now)
+        }
+    }
+
+    private func recordIndexSaved(ok: Bool, count: Int, updatedAt: Double) {
+        guard ok else {
+            ssdIndexNotice = "SSD에 쓸 수 없어 인덱스를 저장하지 못했습니다 (읽기 전용)."
+            return
+        }
+        lastIndexSaveAt = Date(timeIntervalSince1970: updatedAt)
+        lastIndexTrackCount = count
+        UserDefaults.standard.set(updatedAt, forKey: Self.lastIndexSaveKey)
+        ssdIndexNotice = "SSD에 인덱스 \(count)곡 저장됨"
+    }
+
+    /// [인덱스 SSD 저장]: 현재 전체 곡 목록을 SSD 루트의 SSDAudio_index.json 에 수동 저장한다.
+    func saveIndexToSSD() {
+        guard let root = connectedRootURL else {
+            ssdIndexNotice = "SSD가 연결되어 있지 않습니다."
+            return
+        }
+        let snapshot = tracks
+        guard !snapshot.isEmpty else {
+            ssdIndexNotice = "저장할 곡이 없습니다."
+            return
+        }
+        let skipped = skippedFiles
+        let mtimes = currentFolderMtimes
+        let rootPath = root.path
+        ssdIndexNotice = "SSD에 인덱스 저장 중..."
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let now = Date().timeIntervalSince1970
+            let file = SSDIndexSync.makeFile(
+                tracks: snapshot,
+                skipped: skipped,
+                folderMtimes: mtimes,
+                rootPath: rootPath,
+                updatedAt: now
+            )
+            let ok = SSDIndexSync.write(file, to: root)
+            let count = snapshot.count
+            await MainActor.run { [weak self] in
+                guard let self, self.connectedRootURL?.path == rootPath else { return }
+                self.recordIndexSaved(ok: ok, count: count, updatedAt: now)
+            }
+        }
+    }
+
+    /// [SSD 인덱스 불러오기]: SSD 루트의 SSDAudio_index.json 을 읽어 폴더 스캔 없이 라이브러리를 복원한다.
+    func loadIndexFromSSD() {
+        guard let root = connectedRootURL else {
+            ssdIndexNotice = "SSD가 연결되어 있지 않습니다."
+            return
+        }
+        let rootPath = root.path
+        let rootName = root.lastPathComponent
+        scanGeneration += 1
+        let generation = scanGeneration
+        isScanning = true
+        ssdIndexNotice = "SSD 인덱스 불러오는 중..."
+        statusMessage = "\(rootName) SSD 인덱스 불러오는 중..."
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let index = SSDIndexSync.read(from: root)
+            guard let index, !index.tracks.isEmpty else {
+                let exists = FileManager.default.fileExists(
+                    atPath: root.appendingPathComponent(SSDIndexSync.fileName).path
+                )
+                await MainActor.run { [weak self] in
+                    guard let self, self.scanGeneration == generation else { return }
+                    self.isScanning = false
+                    self.ssdIndexNotice = exists
+                        ? "SSD의 SSDAudio_index.json 을 읽을 수 없습니다."
+                        : "SSD에 SSDAudio_index.json 파일이 없습니다."
+                    self.statusMessage = self.ssdIndexNotice ?? ""
+                }
+                return
+            }
+            let restored = Self.buildLibrary(fromSSDIndex: index, rootURL: root)
+            Self.saveIndexCache(
+                restored.cachedTracks,
+                rootPath: rootPath,
+                rootName: rootName,
+                skippedFiles: restored.skipped,
+                folderMtimes: restored.folderMtimes
+            )
+            await MainActor.run { [weak self] in
+                guard let self, self.scanGeneration == generation else { return }
+                self.applySSDIndexLibrary(restored, index: index, rootURL: root)
+            }
+        }
     }
 
     /// 백그라운드에서 만든 인덱스 묶음을 메인 스레드에 원자적으로 적용한다. (O(1))
@@ -2153,6 +2367,10 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
             lastLibrarySyncAt = Date(timeIntervalSince1970: lastSync)
         }
         localLibraryUpdatedAt = defaults.double(forKey: Self.libraryUpdatedKey)
+        let lastIndexSave = defaults.double(forKey: Self.lastIndexSaveKey)
+        if lastIndexSave > 0 {
+            lastIndexSaveAt = Date(timeIntervalSince1970: lastIndexSave)
+        }
         guard let data = defaults.data(forKey: libraryStorageKey),
               let decoded = try? JSONDecoder().decode(SavedLibraryData.self, from: data) else { return }
         favorites = Set(decoded.favorites)

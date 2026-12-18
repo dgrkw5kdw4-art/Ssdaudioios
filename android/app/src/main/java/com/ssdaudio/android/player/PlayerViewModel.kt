@@ -31,6 +31,7 @@ import com.ssdaudio.android.core.LibraryIndexCache
 import com.ssdaudio.android.core.LibraryOps
 import com.ssdaudio.android.core.LibrarySync
 import com.ssdaudio.android.core.SSDLibraryFile
+import com.ssdaudio.android.core.SsdIndexSync
 import com.ssdaudio.android.core.LrcLine
 import com.ssdaudio.android.core.LrcParser
 import com.ssdaudio.android.core.PlaybackQueue
@@ -129,6 +130,16 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     var librarySyncMessage by mutableStateOf<String?>(null)
         private set
 
+    // ── SSD 공용 라이브러리 인덱스 (SSDAudio_index.json) ─────────────────────
+    /** 마지막으로 SSD 인덱스를 저장(또는 불러온) 시각 (epoch ms, 0이면 아직 없음) */
+    var lastIndexSaveAt by mutableStateOf(0L)
+        private set
+    /** SSD 인덱스에 들어 있던 곡 수 */
+    var lastIndexTrackCount by mutableStateOf(0)
+        private set
+    var ssdIndexMessage by mutableStateOf<String?>(null)
+        private set
+
     private var controllerFuture: ListenableFuture<MediaController>? = null
     private var controller: MediaController? = null
     private var connectedTreeUri: Uri? = null
@@ -165,6 +176,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
 
     // SSD 보관함 동기화 상태
     private var autoSyncJob: Job? = null
+    private var autoIndexSaveJob: Job? = null
     private var ssdReadOnly = false
     private var libraryUpdatedAtMs: Long = 0L
 
@@ -306,7 +318,8 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             return
         }
         val lrcUri = track.lrcUri
-        if (lrcUri == null) {
+        val lrcRelPath = track.lrcRelPath
+        if (lrcUri == null && lrcRelPath.isNullOrEmpty()) {
             parsedLyrics[track.id] = emptyList()
             lrcLinesByTrack = lrcLinesByTrack + (track.id to emptyList())
             return
@@ -314,8 +327,15 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             val lines = withContext(Dispatchers.IO) {
                 runCatching {
+                    // SSDAudio_index.json 에서 복원한 곡은 lrcUri 가 없고 lrcRelPath 만 있다.
+                    // 재생 시점에 상대 경로로 SAF 문서 URI 를 찾아 가사를 읽는다.
+                    val uriString = lrcUri ?: lrcRelPath?.let { rel ->
+                        val tree = connectedTreeUri ?: return@let null
+                        saf.resolveDocumentId(tree, rel)?.let { saf.documentUriString(tree, it) }
+                    }
+                    if (uriString.isNullOrEmpty()) return@runCatching emptyList()
                     getApplication<Application>().contentResolver
-                        .openInputStream(Uri.parse(lrcUri))
+                        .openInputStream(Uri.parse(uriString))
                         ?.use { input -> LrcParser.parse(input.readBytes()) }
                 }.getOrNull() ?: emptyList()
             }
@@ -511,7 +531,11 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         val incremental: Boolean = false,
         val rescannedFolders: Int = 0,
         val reusedFolders: Int = 0,
-        val failed: Boolean = false
+        val failed: Boolean = false,
+        /** SSDAudio_index.json 에서 바로 복원했는지 (재귀 스캔 생략) */
+        val indexLoaded: Boolean = false,
+        /** 불러온 SSD 인덱스의 updatedAt (epoch ms, 알 수 없으면 0) */
+        val indexUpdatedAtMs: Long = 0L
     )
 
     private fun connectAndScan(treeUri: Uri, forceRescan: Boolean, fullScan: Boolean = false) {
@@ -566,6 +590,45 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                             cached = true,
                             lrcCount = restored.count { it.lrcUri != null },
                             skipped = cache.skippedFiles
+                        )
+                    }
+                }
+
+                // 1.5) SSD 공용 인덱스(SSDAudio_index.json) 우선: 로컬 캐시가 없고 SSD 루트에
+                //      인덱스가 있으면 SAF 폴더를 재귀 탐색하지 않고 인덱스만 읽어 즉시 복원한다.
+                //      문서 URI(docId)는 인덱스에 없으므로 재생 시점에 상대 경로로 찾아 캐싱한다.
+                if (!forceRescan && !fullScan) {
+                    val indexText = saf.readRootTextFile(treeUri, SsdIndexSync.FILE_NAME)
+                    val ssdIndex = SsdIndexSync.decode(indexText)
+                    if (ssdIndex != null && ssdIndex.tracks.isNotEmpty()) {
+                        val cachedTracks = SsdIndexSync.cachedTracks(ssdIndex)
+                        val restored = SsdIndexSync.toTrackItems(ssdIndex)
+                        val indexUpdatedAtMs = (ssdIndex.updatedAt * 1000.0).toLong()
+                        val cacheObj = LibraryIndexCache(
+                            rootTreeUri = treeUri.toString(),
+                            rootDocId = rootDocId,
+                            rootName = rootName,
+                            savedAt = if (indexUpdatedAtMs > 0) indexUpdatedAtMs else System.currentTimeMillis(),
+                            tracks = cachedTracks,
+                            skippedFiles = SsdIndexSync.skippedFiles(ssdIndex),
+                            folderMtimes = SsdIndexSync.folderMtimesMs(ssdIndex)
+                        )
+                        saf.saveCache(cacheObj)
+                        val byFolder = FolderTree.groupTracksByFolder(restored)
+                        val tree = FolderTree.buildFolderTree(byFolder)
+                        val checked = HashSet<String>()
+                        for (t in restored) if (!t.artist.isNullOrBlank()) checked.add(t.id)
+                        return@withContext ConnectOutcome(
+                            tracks = restored,
+                            byFolder = byFolder,
+                            tree = tree,
+                            cache = cacheObj,
+                            checkedIds = checked,
+                            cached = false,
+                            lrcCount = restored.count { it.lrcRelPath != null },
+                            skipped = cacheObj.skippedFiles,
+                            indexLoaded = true,
+                            indexUpdatedAtMs = indexUpdatedAtMs
                         )
                     }
                 }
@@ -685,12 +748,24 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             applyLibrary(list, outcome.byFolder, outcome.tree, outcome.cache, outcome.checkedIds, outcome.skipped)
             cacheAppliedTreeUri = treeUri.toString()
             statusMessage = when {
+                outcome.indexLoaded -> "$rootName SSD 인덱스(${list.size}곡) 불러옴 — 스캔 생략"
                 outcome.cached -> "$rootName 연결됨 · ${list.size}곡 (캐시)"
                 outcome.incremental -> "$rootName ${list.size}곡 재스캔 완료 (재스캔 ${outcome.rescannedFolders}폴더 · 재사용 ${outcome.reusedFolders}폴더)"
                 else -> "$rootName ${list.size}곡 스캔 완료 (LRC ${outcome.lrcCount}개)"
             }
             if (outcome.skipped.isNotEmpty()) {
                 statusMessage = statusMessage + " · 불량 ${outcome.skipped.size}건 스킵"
+            }
+            if (outcome.indexLoaded) {
+                lastIndexTrackCount = list.size
+                if (outcome.indexUpdatedAtMs > 0) lastIndexSaveAt = outcome.indexUpdatedAtMs
+                ssdIndexMessage = "SSD 인덱스 ${list.size}곡 불러옴 (스캔 생략)"
+            } else if (!outcome.cached) {
+                // 전체/증분 스캔 완료: SSD 공용 인덱스도 백그라운드에서 갱신한다.
+                // (쓰기 권한 없음·읽기 전용 SSD 면 예외 없이 건너뜀)
+                outcome.cache?.let { cacheObj ->
+                    scheduleIndexSaveToSSD(treeUri, cacheObj, list.size, isAutomatic = true)
+                }
             }
             startBackgroundTagIndexing()
             autoMergeLibraryFromSSD(treeUri)
@@ -754,11 +829,13 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         tagIndexJob?.cancel()
         val snapshot = tracks
         val checkedSnapshot = HashSet(tagCheckedIds)
-        if (snapshot.none { it.artist.isNullOrBlank() && it.id !in checkedSnapshot }) return
+        // SSDAudio_index.json 에서 복원한 곡(uri 비어 있음)은 아직 DocumentFile URI 를 몰라서
+        // 파일을 열 수 없으므로 재생으로 URI 가 찾아지기 전까지 태그 인덱싱을 건너뜁니다.
+        if (snapshot.none { it.uri.isNotBlank() && it.artist.isNullOrBlank() && it.id !in checkedSnapshot }) return
 
         tagIndexJob = viewModelScope.launch {
             val candidates = withContext(Dispatchers.Default) {
-                snapshot.filter { it.artist.isNullOrBlank() && it.id !in checkedSnapshot }
+                snapshot.filter { it.uri.isNotBlank() && it.artist.isNullOrBlank() && it.id !in checkedSnapshot }
             }
             if (generation != tagIndexGeneration) return@launch
 
@@ -966,6 +1043,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         normalizeVolume = libraryPrefs.getBoolean(KEY_NORMALIZE_VOLUME, false)
         crossfadeSeconds = Crossfade.normalizeSeconds(libraryPrefs.getInt(KEY_CROSSFADE_SECONDS, 0))
         lastLibrarySyncAt = libraryPrefs.getLong(KEY_LAST_SYNC_AT, 0L)
+        lastIndexSaveAt = libraryPrefs.getLong(KEY_LAST_INDEX_SAVE_AT, 0L)
         libraryUpdatedAtMs = libraryPrefs.getLong(KEY_LIBRARY_UPDATED_AT, 0L)
         PlaybackFxBridge.normalizeEnabled = normalizeVolume
         val data = IndexCacheCodec.decodeSaved(libraryPrefs.getString(KEY_LIBRARY, null))
@@ -1081,6 +1159,78 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                 return@launch
             }
             applyRemoteLibrary(treeUri, remote, writeBack = true, prefix = "SSD에서 불러왔습니다")
+        }
+    }
+
+    // ── SSD 공용 라이브러리 인덱스 (SSDAudio_index.json) ────────────────────
+
+    /**
+     * 현재 전체 곡 목록을 SSD 루트의 SSDAudio_index.json 에 수동 저장한다.
+     * (아이폰은 이 파일 하나만 읽어 폴더 스캔 없이 라이브러리를 바로 띄운다)
+     */
+    fun saveIndexToSSD() {
+        val treeUri = connectedTreeUri
+        if (treeUri == null) {
+            ssdIndexMessage = "SSD가 연결되어 있지 않습니다."
+            return
+        }
+        val base = currentCache
+        if (tracks.isEmpty() || base == null) {
+            ssdIndexMessage = "저장할 곡이 없습니다."
+            return
+        }
+        val artistById = HashMap<String, String>(tracks.size)
+        for (t in tracks) {
+            val a = t.artist
+            if (!a.isNullOrBlank()) artistById[t.id] = a
+        }
+        val merged = base.tracks.map { c ->
+            val a = artistById[c.id]
+            if (a != null && a != c.artist) c.copy(artist = a, artistChecked = true) else c
+        }
+        val cache = base.copy(tracks = merged, skippedFiles = skippedFiles)
+        ssdIndexMessage = "SSD에 인덱스 저장 중..."
+        scheduleIndexSaveToSSD(treeUri, cache, tracks.size, isAutomatic = false)
+    }
+
+    /**
+     * SSD 공용 인덱스를 백그라운드에서 SSD 루트에 저장한다.
+     * 읽기 전용 SSD·쓰기 권한 없음 등으로 쓸 수 없으면 예외 없이 건너뛰고 안내만 남긴다.
+     */
+    private fun scheduleIndexSaveToSSD(
+        treeUri: Uri,
+        cache: LibraryIndexCache,
+        trackCount: Int,
+        isAutomatic: Boolean
+    ) {
+        autoIndexSaveJob?.cancel()
+        val cachedTracks = cache.tracks
+        val skippedPaths = cache.skippedFiles.map { it.path }
+        val mtimes = cache.folderMtimes
+        autoIndexSaveJob = viewModelScope.launch {
+            val nowMs = System.currentTimeMillis()
+            val ok = withContext(Dispatchers.IO) {
+                val file = SsdIndexSync.makeFile(
+                    tracks = cachedTracks,
+                    skippedPaths = skippedPaths,
+                    folderMtimesMs = mtimes,
+                    updatedAt = nowMs / 1000.0
+                )
+                saf.writeRootTextFile(treeUri, SsdIndexSync.FILE_NAME, SsdIndexSync.encode(file))
+            }
+            if (connectedTreeUri != treeUri) return@launch
+            if (ok) {
+                lastIndexSaveAt = nowMs
+                lastIndexTrackCount = trackCount
+                libraryPrefs.edit().putLong(KEY_LAST_INDEX_SAVE_AT, nowMs).apply()
+                ssdIndexMessage = if (isAutomatic) {
+                    "SSD에 인덱스 ${trackCount}곡 자동 저장됨"
+                } else {
+                    "SSD에 인덱스 ${trackCount}곡 저장됨"
+                }
+            } else {
+                ssdIndexMessage = "SSD에 쓸 수 없어 인덱스를 저장하지 못했습니다 (읽기 전용)."
+            }
         }
     }
 
@@ -1258,19 +1408,50 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         artworkJob?.cancel()
         currentArtwork = null
         artworkJob = viewModelScope.launch {
-            val artwork = withContext(Dispatchers.IO) { saf.readArtwork(track.uri) }
+            // SSDAudio_index.json 에서 복원한 곡은 uri 가 비어 있다.
+            // 재생 시점에 상대 경로로 DocumentFile URI 를 찾아(안전 폴백) 캐싱한 뒤 재생한다.
+            val playable = withContext(Dispatchers.IO) { resolveTrackUriIfNeeded(track) }
+            if (entryGen != playbackEntryGeneration) return@launch
+            if (playable !== track) rememberResolvedTrack(playable)
+            val artwork = withContext(Dispatchers.IO) { saf.readArtwork(playable.uri) }
             if (entryGen != playbackEntryGeneration) return@launch
             currentArtwork = artwork.bitmap?.asImageBitmap()
             val controllerNow = controller ?: return@launch
             // 반복(전체/한곡)은 PlaybackQueue 가 직접 처리하므로 ExoPlayer 자체 반복은 끈다.
             controllerNow.repeatMode = Player.REPEAT_MODE_OFF
             controllerNow.setMediaItems(
-                listOf(toMediaItem(track, artwork.bytes)),
+                listOf(toMediaItem(playable, artwork.bytes)),
                 0,
                 positionMs.coerceAtLeast(0L)
             )
             controllerNow.play()
         }
+    }
+
+    /**
+     * SSDAudio_index.json 에서 복원한 곡(uri 비어 있음)의 재생 URI 를 상대 경로로 SAF 에서 찾는다.
+     * 찾은 문서 ID 는 SafLibrary 가 캐싱하므로 같은 경로는 다시 트리를 탐색하지 않는다. (IO 스레드 호출)
+     */
+    private fun resolveTrackUriIfNeeded(track: TrackItem): TrackItem {
+        if (track.uri.isNotBlank()) return track
+        val treeUri = connectedTreeUri ?: return track
+        val docId = saf.resolveDocumentId(treeUri, track.id) ?: return track
+        val uri = saf.documentUriString(treeUri, docId)
+        var lrcUri: String? = track.lrcUri
+        if (lrcUri.isNullOrEmpty()) {
+            val lrcRel = track.lrcRelPath
+            if (!lrcRel.isNullOrEmpty()) {
+                lrcUri = saf.resolveDocumentId(treeUri, lrcRel)?.let { saf.documentUriString(treeUri, it) }
+            }
+        }
+        return track.copy(uri = uri, lrcUri = lrcUri ?: track.lrcUri)
+    }
+
+    /** 재생 시점에 찾아낸 URI 를 조회 맵과 현재 곡 상태에 반영한다. (메인 스레드) */
+    private fun rememberResolvedTrack(resolved: TrackItem) {
+        tracksByIdMap[resolved.id] = resolved
+        val cur = currentTrack
+        if (cur != null && cur.id == resolved.id) currentTrack = resolved
     }
 
     /** 주어진 목록을 순서대로 재생한다. (셔플 끔) */
@@ -1456,6 +1637,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         tagIndexJob?.cancel()
         artworkJob?.cancel()
         autoSyncJob?.cancel()
+        autoIndexSaveJob?.cancel()
         if (PlaybackCommandBridge.onNext === nextBridgeHandler) PlaybackCommandBridge.onNext = null
         if (PlaybackCommandBridge.onPrevious === previousBridgeHandler) PlaybackCommandBridge.onPrevious = null
         controller?.removeListener(playerListener)
@@ -1471,6 +1653,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         private const val KEY_CROSSFADE_SECONDS = "ssd_audio_crossfade_seconds_v1"
         private const val KEY_LAST_SYNC_AT = "ssd_audio_last_sync_v1"
         private const val KEY_LIBRARY_UPDATED_AT = "ssd_audio_library_updated_v1"
+        private const val KEY_LAST_INDEX_SAVE_AT = "ssd_audio_last_index_save_v1"
         private const val NORMALIZED_BASE_VOLUME = 0.90f
         private const val MSG_PLAYER_CONNECTING = "플레이어 연결 중입니다. 잠시 후 다시 시도해 주세요."
         private const val TAG_BATCH_SIZE = 20

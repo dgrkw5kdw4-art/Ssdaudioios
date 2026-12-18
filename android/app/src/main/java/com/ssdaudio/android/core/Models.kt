@@ -23,7 +23,12 @@ data class TrackItem(
     val ext: String,
     val lrcUri: String? = null,
     val lrcLines: List<LrcLine> = emptyList(),
-    val artist: String? = null
+    val artist: String? = null,
+    /**
+     * SSDAudio_index.json 에서 복원한 곡처럼 SAF 문서 URI 를 아직 모를 때의 .lrc 상대 경로.
+     * 재생 시점에 상대 경로로 DocumentFile URI 를 찾아 lrcUri 로 채운다.
+     */
+    val lrcRelPath: String? = null
 )
 
 /** 폴더 트리 노드. [trackCount] 는 하위 폴더 포함 총 곡 수, [directTrackCount] 는 이 폴더 직속 곡 수 */

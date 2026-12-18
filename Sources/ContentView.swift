@@ -86,18 +86,20 @@ struct ContentView: View {
                 .tint(HifiTheme.champagne)
                 .accessibilityLabel("드라이브 모드")
 
-                // 곡을 추가·삭제했을 때만 직접 누르는 수동 재스캔 (평소 연결은 캐시만 사용)
+                // 곡을 추가·삭제했을 때만 직접 누르는 전체 재스캔.
+                // SSD 루트에 SSDAudio_index.json 이 있으면 평소 연결·재스캔은 인덱스만 읽고,
+                // 이 버튼(전체 재스캔)만 폴더 전체를 실제로 다시 읽는다.
                 Button {
-                    store.rescanSSD()
+                    store.rescanSSD(fullScan: true)
                 } label: {
-                    Text("재스캔")
+                    Text("전체 재스캔")
                         .font(.caption)
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
                 .tint(HifiTheme.champagne)
                 .disabled(store.connectedRootName == nil || store.isScanning)
-                .accessibilityLabel("SSD 다시 스캔")
+                .accessibilityLabel("SSD 전체 재스캔")
 
                 Button("폴더 연결") {
                     showFolderPicker = true
@@ -711,6 +713,14 @@ struct LibraryView: View {
         return f
     }()
 
+    /// SSD 인덱스 상태 한 줄 (곡 수 · 시각, 없으면 "없음")
+    private var indexSummary: String {
+        var parts: [String] = []
+        if let count = store.lastIndexTrackCount { parts.append("\(count)곡") }
+        if let date = store.lastIndexSaveAt { parts.append(Self.syncFormatter.string(from: date)) }
+        return parts.isEmpty ? "없음" : parts.joined(separator: " · ")
+    }
+
     var body: some View {
         NavigationStack {
             List {
@@ -759,6 +769,71 @@ struct LibraryView: View {
                             .disabled(store.connectedRootName == nil)
                         }
                         .font(.footnote.weight(.semibold))
+                    }
+                    .padding(.vertical, 4)
+
+                    // ── SSD 공용 라이브러리 인덱스 (SSDAudio_index.json) ──────────────
+                    // 안드로이드에서 스캔한 전체 곡 목록을 SSD에 저장해 두면,
+                    // 아이폰은 폴더를 재귀 스캔하지 않고 이 파일 1개만 읽어 바로 재생한다.
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("SSDAudio_index.json")
+                                .font(.caption.monospaced())
+                                .foregroundColor(HifiTheme.champagne)
+                            Spacer()
+                            Text("전체 곡 인덱스")
+                                .font(.caption2)
+                                .foregroundColor(HifiTheme.muted)
+                        }
+                        Text("전체 곡 목록을 SSD에 저장해 아이폰에서 폴더 스캔 없이 1초 만에 불러옵니다.")
+                            .font(.caption2)
+                            .foregroundColor(HifiTheme.muted)
+                        Text("인덱스: \(indexSummary)")
+                            .font(.caption2)
+                            .foregroundColor(HifiTheme.champagne)
+                        if let notice = store.ssdIndexNotice {
+                            Text(notice)
+                                .font(.caption2)
+                                .foregroundColor(HifiTheme.gold)
+                        }
+                        HStack(spacing: 10) {
+                            Button {
+                                store.saveIndexToSSD()
+                            } label: {
+                                Label("인덱스 SSD 저장", systemImage: "square.and.arrow.down")
+                                    .frame(maxWidth: .infinity)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.75)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(HifiTheme.gold)
+                            .foregroundColor(HifiTheme.background)
+                            .disabled(store.connectedRootName == nil || store.tracks.isEmpty)
+
+                            Button {
+                                store.loadIndexFromSSD()
+                            } label: {
+                                Label("SSD 인덱스 불러오기", systemImage: "square.and.arrow.up")
+                                    .frame(maxWidth: .infinity)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.75)
+                            }
+                            .buttonStyle(.bordered)
+                            .tint(HifiTheme.champagne)
+                            .disabled(store.connectedRootName == nil || store.isScanning)
+                        }
+                        .font(.caption.weight(.semibold))
+
+                        Button {
+                            store.rescanSSD(fullScan: true)
+                        } label: {
+                            Label("전체 재스캔", systemImage: "arrow.triangle.2.circlepath")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(HifiTheme.champagne)
+                        .font(.footnote.weight(.semibold))
+                        .disabled(store.connectedRootName == nil || store.isScanning)
                     }
                     .padding(.vertical, 4)
                 }

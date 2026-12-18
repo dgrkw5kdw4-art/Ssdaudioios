@@ -229,13 +229,15 @@ class SafLibrary(private val context: Context) {
         }
     }
 
-    /** 캐시의 상대 경로 + 문서 ID 로 재스캔 없이 TrackItem 목록을 즉시 복원한다. */
+    /** 캐시의 상대 경로 + 문서 ID 로 재스캔 없이 TrackItem 목록을 즉시 복원한다.
+     *  SSDAudio_index.json 에서 복원한 캐시처럼 docId 가 비어 있으면 uri 를 비워 두고,
+     *  재생 시점에 상대 경로로 DocumentFile URI 를 찾는다. ([resolveDocumentId]) */
     fun restoreTracks(cache: LibraryIndexCache, treeUri: Uri): List<TrackItem> =
         cache.tracks.map { cached: CachedTrack ->
-            val docId = cached.docId.ifEmpty { cached.id }
+            val docId = cached.docId
             TrackItem(
                 id = cached.id,
-                uri = buildDocumentUri(treeUri, docId).toString(),
+                uri = if (docId.isEmpty()) "" else buildDocumentUri(treeUri, docId).toString(),
                 name = cached.name,
                 title = cached.title,
                 folderPath = cached.folderPath,
@@ -244,9 +246,53 @@ class SafLibrary(private val context: Context) {
                     buildDocumentUri(treeUri, it).toString()
                 },
                 lrcLines = emptyList(),
-                artist = cached.artist?.takeIf { it.isNotBlank() }
+                artist = cached.artist?.takeIf { it.isNotBlank() },
+                lrcRelPath = cached.lrcRelPath?.takeIf { it.isNotEmpty() }
             )
         }
+
+    // MARK: - 상대 경로 → SAF 문서 URI 안전 폴백 (SSDAudio_index.json 에서 복원한 곡 재생용)
+
+    // 상대 경로별 문서 ID 캐시 (한 번 찾은 경로·폴더는 다시 트리를 탐색하지 않는다)
+    private val docIdByRelPath = HashMap<String, String>()
+    // 부모 문서 ID별 자식 이름 → 문서 ID 캐시 (형제 곡 조회를 O(1) 로)
+    private val childDocIdByParent = HashMap<String, Map<String, String>>()
+
+    /**
+     * SSD 루트 기준 상대 경로(예: "가요/김광석/서른즈음에.mp3")로 SAF 문서 ID 를 찾는다.
+     * SSDAudio_index.json 에는 문서 ID 가 없으므로 재생·가사 로드 시점에 이 함수로 DocumentFile URI 를 찾아 캐싱한다.
+     * 파일이 없거나 접근할 수 없으면 null. (반드시 백그라운드 스레드에서 호출)
+     */
+    fun resolveDocumentId(treeUri: Uri, relativePath: String): String? {
+        val clean = relativePath.trim('/')
+        if (clean.isEmpty()) return null
+        val treeKey = treeUri.toString()
+        val pathKey = "$treeKey::$clean"
+        docIdByRelPath[pathKey]?.let { return it }
+        val rootDocId = runCatching { rootDocumentId(treeUri) }.getOrNull() ?: return null
+        var parentDocId = rootDocId
+        var parentRel = ""
+        val parts = clean.split('/')
+        for ((i, part) in parts.withIndex()) {
+            val childrenKey = "$treeKey::$parentDocId"
+            val children = childDocIdByParent[childrenKey] ?: runCatching {
+                queryChildren(treeUri, parentDocId)?.associate { it.name to it.docId }
+            }.getOrNull()?.also { map ->
+                // 너무 커지지 않게 폴더 수만큼만 유지한다. (경로 탐색 중 방문한 폴더 단위)
+                if (childDocIdByParent.size < MAX_RESOLVED_FOLDER_CACHE) childDocIdByParent[childrenKey] = map
+            }
+            val docId = children?.get(part) ?: return null
+            val rel = if (parentRel.isEmpty()) part else "$parentRel/$part"
+            if (docIdByRelPath.size < MAX_RESOLVED_PATH_CACHE) docIdByRelPath["$treeKey::$rel"] = docId
+            if (i == parts.lastIndex) return docId
+            parentDocId = docId
+            parentRel = rel
+        }
+        return null
+    }
+
+    fun documentUriString(treeUri: Uri, docId: String): String =
+        buildDocumentUri(treeUri, docId).toString()
 
     /**
      * 백그라운드 아티스트 태그 인덱싱용: MediaMetadataRetriever 로 Artist/AlbumArtist 를 읽는다.
@@ -511,6 +557,8 @@ class SafLibrary(private val context: Context) {
         private const val KEY_TREE_URI = "ssd_tree_uri_v1"
         private const val INDEX_DIR_NAME = "SSDAudioIndex"
         private const val INDEX_FILE_NAME = "library_index_v1.json"
+        private const val MAX_RESOLVED_PATH_CACHE = 300_000
+        private const val MAX_RESOLVED_FOLDER_CACHE = 20_000
 
         /**
          * ExoPlayer(Media3)가 하드웨어/기본 디코더로 재생하는 형식.

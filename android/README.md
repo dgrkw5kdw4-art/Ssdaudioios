@@ -175,3 +175,8 @@ jobs:
 - **라이브러리 정리 도우미**: `core/LibraryAnalyzer.kt` 가 `Dispatchers.Default` 에서 O(N) 한 번의 순회로 중복 의심 곡 그룹(상위 100개 표시 + 전체 건수)과 가사/아티스트 없는 곡·불량 파일 통계를 계산합니다. 보관함 상단 `라이브러리 정리 도우미`에서 확인하고 그룹을 펼쳐 폴더 경로·확장자 확인 및 바로 재생할 수 있습니다.
 - **드라이브 모드 + 스마트 믹스**: 상단 바·풀스크린 플레이어의 🚗 버튼으로 초대형 버튼·큰 가사 1~2줄·셔플/반복 토글 화면을 열고 `FLAG_KEEP_SCREEN_ON` 으로 화면 꺼짐을 방지합니다. 폴더 탭 `스마트 믹스` 칩으로 무손실(FLAC/WAV)·가사 있는 곡·아티스트 있는 곡·MP3/FLAC/M4A 조건 전체/셔플 재생을 지원합니다. (`ui/Features.kt`, `core/SmartMix.kt`)
 - **Hi-Fi 테마**: 딥 매트 차콜·건메탈·브러시드 다크 그레이·메탈릭 보더·샴페인 골드 팔레트를 `ui/Theme.kt` 에 정의해 상단 바·탭·미니플레이어·풀스크린 플레이어(골드 베젤 앨범 커버, 오디오 포맷 뱃지, 골드 시크바·재생 버튼 링)·드라이브 모드에 적용했습니다.
+
+## v5 추가 기능 (SSD 공용 라이브러리 인덱스)
+- **SSD 공용 라이브러리 인덱스 (`SSDAudio_index.json`)**: SSD 루트에 전체 곡 목록(`version`, `updatedAt`, `tracks[{id, name, title, artist, ext, folderPath, hasLrc, lrcPath}]`, `skippedFiles`, `folderMtimes` 초 단위)을 iOS 와 100% 호환되는 공통 JSON으로 저장합니다. (`core/SsdIndex.kt`)
+- **자동·수동 저장**: 전체 스캔·증분 스캔이 끝나면 로컬 캐시(`library_index_v1.json`)와 함께 백그라운드로 SSD 루트에 `SSDAudio_index.json`을 씁니다(`SafLibrary.writeRootTextFile`, 쓰기 권한 없음·읽기 전용은 예외 없이 스킵). 보관함 상단 `SSD 동기화` 카드에는 인덱스 곡 수·마지막 저장 시각·안내와 `인덱스 SSD 저장` 버튼을 추가했습니다.
+- **인덱스에서 복원 시 안전 폴백**: 로컬 캐시가 없고 SSD 루트에 `SSDAudio_index.json`이 있으면 폴더를 재귀 탐색하지 않고 인덱스만 읽어 라이브러리를 바로 띄웁니다(상태 `SSD 인덱스(N곡) 불러옴 — 스캔 생략`). SAF 문서 URI(`docId`)는 인덱스에 없으므로 재생·가사 로드 시점에 상대 경로로 `DocumentFile` URI 를 찾아 캐싱합니다(`SafLibrary.resolveDocumentId`/`documentUriString`, 곡별 `TrackItem.lrcRelPath`).

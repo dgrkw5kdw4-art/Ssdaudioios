@@ -1413,4 +1413,315 @@ final class SSDAudioiOSTests: XCTestCase {
         XCTAssertEqual(reloadedOff.crossfadeSeconds, 0)
         XCTAssertEqual(reloadedOff.baseVolume, 1.0, accuracy: 0.0001)
     }
+
+    // MARK: - SSD 공용 라이브러리 인덱스 (SSDAudio_index.json)
+
+    func testSSDIndexJSONFormatAndCrossPlatformCompat() throws {
+        let file = SSDIndexFile(
+            version: 1,
+            updatedAt: 1_790_000_000.5,
+            tracks: [
+                SSDIndexTrack(
+                    id: "가요/ㄱ/김광석/서른즈음에.mp3",
+                    name: "서른즈음에.mp3",
+                    title: "서른즈음에",
+                    artist: "김광석",
+                    ext: "MP3",
+                    folderPath: "가요/ㄱ/김광석",
+                    hasLrc: true,
+                    lrcPath: "가요/ㄱ/김광석/서른즈음에.lrc"
+                ),
+                SSDIndexTrack(
+                    id: "Pop/BTS - Dynamite.flac",
+                    name: "BTS - Dynamite.flac",
+                    title: "BTS - Dynamite",
+                    artist: nil,
+                    ext: "FLAC",
+                    folderPath: "Pop",
+                    hasLrc: false,
+                    lrcPath: nil
+                )
+            ],
+            skippedFiles: ["가요/손상된 파일.mp3"],
+            folderMtimes: ["루트": 1_790_000_000.25, "가요/ㄱ/김광석": 1_789_999_000.5]
+        )
+        let data = try XCTUnwrap(SSDIndexSync.encode(file))
+        let root = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+
+        // Android kotlinx.serialization `SsdIndexFile` 과 100% 호환되는 키 이름/타입
+        XCTAssertEqual(root["version"] as? Int, 1)
+        XCTAssertEqual(root["updatedAt"] as? Double ?? -1, 1_790_000_000.5, accuracy: 0.0001)
+        let tracks = try XCTUnwrap(root["tracks"] as? [[String: Any]])
+        XCTAssertEqual(tracks.count, 2)
+        XCTAssertEqual(tracks[0]["id"] as? String, "가요/ㄱ/김광석/서른즈음에.mp3")
+        XCTAssertEqual(tracks[0]["name"] as? String, "서른즈음에.mp3")
+        XCTAssertEqual(tracks[0]["title"] as? String, "서른즈음에")
+        XCTAssertEqual(tracks[0]["artist"] as? String, "김광석")
+        XCTAssertEqual(tracks[0]["ext"] as? String, "MP3")
+        XCTAssertEqual(tracks[0]["folderPath"] as? String, "가요/ㄱ/김광석")
+        XCTAssertEqual(tracks[0]["hasLrc"] as? Bool, true)
+        XCTAssertEqual(tracks[0]["lrcPath"] as? String, "가요/ㄱ/김광석/서른즈음에.lrc")
+        XCTAssertEqual(tracks[1]["id"] as? String, "Pop/BTS - Dynamite.flac")
+        XCTAssertEqual(tracks[1]["hasLrc"] as? Bool, false)
+        // 값이 없는 선택 필드(artist, lrcPath)는 JSON 에서 생략된다.
+        XCTAssertNil(tracks[1]["artist"])
+        XCTAssertNil(tracks[1]["lrcPath"])
+        XCTAssertEqual(root["skippedFiles"] as? [String], ["가요/손상된 파일.mp3"])
+        let mtimes = try XCTUnwrap(root["folderMtimes"] as? [String: Any])
+        XCTAssertEqual(mtimes.count, 2)
+
+        // 라운드트립
+        let decoded = try XCTUnwrap(SSDIndexSync.decode(data))
+        XCTAssertEqual(decoded, file)
+
+        // Android(kotlinx.serialization) 이 쓴 것과 같은 JSON (키 순서·선택 필드 생략)
+        let androidJSON = """
+        {"version":1,"updatedAt":1790000123.25,"tracks":[{"id":"가요/ㄱ/김광석/서른즈음에.mp3","name":"서른즈음에.mp3","title":"서른즈음에","artist":"김광석","ext":"MP3","folderPath":"가요/ㄱ/김광석","hasLrc":true,"lrcPath":"가요/ㄱ/김광석/서른즈음에.lrc"},{"id":"Pop/BTS - Dynamite.flac","name":"BTS - Dynamite.flac","title":"BTS - Dynamite","ext":"FLAC","folderPath":"Pop","hasLrc":false}],"skippedFiles":["가요/손상된 파일.mp3"],"folderMtimes":{"루트":1790000000.5,"가요/ㄱ/김광석":1789999000.25}}
+        """
+        let fromAndroid = try XCTUnwrap(SSDIndexSync.decode(androidJSON))
+        XCTAssertEqual(fromAndroid.version, 1)
+        XCTAssertEqual(fromAndroid.updatedAt, 1_790_000_123.25, accuracy: 0.0001)
+        XCTAssertEqual(fromAndroid.tracks.count, 2)
+        XCTAssertEqual(fromAndroid.tracks[0].artist, "김광석")
+        XCTAssertTrue(fromAndroid.tracks[0].hasLrc)
+        XCTAssertEqual(fromAndroid.tracks[0].lrcPath, "가요/ㄱ/김광석/서른즈음에.lrc")
+        XCTAssertNil(fromAndroid.tracks[1].artist)
+        XCTAssertFalse(fromAndroid.tracks[1].hasLrc)
+        XCTAssertNil(fromAndroid.tracks[1].lrcPath)
+        XCTAssertEqual(fromAndroid.skippedFiles, ["가요/손상된 파일.mp3"])
+        XCTAssertEqual(fromAndroid.folderMtimes["루트"] ?? -1, 1_790_000_000.5, accuracy: 0.0001)
+
+        // 필드가 빠진 최소 JSON 도 기본값으로 디코딩된다. (hasLrc 가 없으면 lrcPath 유무로 판단)
+        let minimal = try XCTUnwrap(SSDIndexSync.decode("{}"))
+        XCTAssertEqual(minimal.version, 1)
+        XCTAssertEqual(minimal.updatedAt, 0, accuracy: 0)
+        XCTAssertTrue(minimal.tracks.isEmpty)
+        XCTAssertTrue(minimal.skippedFiles.isEmpty)
+        XCTAssertTrue(minimal.folderMtimes.isEmpty)
+        let lrcOnly = try XCTUnwrap(SSDIndexSync.decode("{\"tracks\":[{\"id\":\"A/a.mp3\",\"lrcPath\":\"A/a.lrc\"}]}"))
+        XCTAssertEqual(lrcOnly.tracks.count, 1)
+        XCTAssertTrue(lrcOnly.tracks[0].hasLrc)
+        XCTAssertEqual(lrcOnly.tracks[0].lrcPath, "A/a.lrc")
+        XCTAssertEqual(lrcOnly.tracks[0].folderPath, "루트")
+        XCTAssertNil(SSDIndexSync.decode("not json"))
+        XCTAssertNil(SSDIndexSync.decode("   "))
+    }
+
+    func testSSDIndexRestoreTracksFolderTreeArtistsAndCache() throws {
+        let root = try makeTempDirectory(prefix: "SSDIndexRestore")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let index = SSDIndexFile(
+            version: 1,
+            updatedAt: 1_790_000_000,
+            tracks: [
+                SSDIndexTrack(
+                    id: "가요/ㄱ/김광석/서른즈음에.mp3",
+                    name: "서른즈음에.mp3",
+                    title: "서른즈음에",
+                    artist: "김광석",
+                    ext: "MP3",
+                    folderPath: "가요/ㄱ/김광석",
+                    hasLrc: true,
+                    lrcPath: "가요/ㄱ/김광석/서른즈음에.lrc"
+                ),
+                SSDIndexTrack(
+                    id: "가요/ㄱ/김광석/먼지가 되어.flac",
+                    name: "먼지가 되어.flac",
+                    title: "먼지가 되어",
+                    artist: nil,
+                    ext: "FLAC",
+                    folderPath: "가요/ㄱ/김광석",
+                    hasLrc: false,
+                    lrcPath: nil
+                ),
+                SSDIndexTrack(
+                    id: "Pop/BTS - Dynamite.m4a",
+                    name: "BTS - Dynamite.m4a",
+                    title: "BTS - Dynamite",
+                    artist: "BTS",
+                    ext: "M4A",
+                    folderPath: "Pop",
+                    hasLrc: true,
+                    lrcPath: "Pop/BTS - Dynamite.lrc"
+                ),
+                SSDIndexTrack(
+                    id: "루트곡.mp3",
+                    name: "루트곡.mp3",
+                    title: "루트곡",
+                    artist: nil,
+                    ext: "MP3",
+                    folderPath: "루트",
+                    hasLrc: false,
+                    lrcPath: nil
+                )
+            ],
+            skippedFiles: ["Pop/0바이트.mp3"],
+            folderMtimes: ["루트": 1_790_000_000, "가요/ㄱ/김광석": 1_789_999_000]
+        )
+
+        // 1) 상대 경로 + rootURL 로 실제 파일 URL/TrackItem 복원
+        let tracks = SSDIndexSync.restoreTracks(index, rootURL: root)
+        XCTAssertEqual(tracks.count, 4)
+        XCTAssertEqual(tracks.map { $0.id }, index.tracks.map { $0.id })
+        XCTAssertEqual(
+            tracks[0].fileURL.standardizedFileURL.path,
+            root.appendingPathComponent("가요/ㄱ/김광석/서른즈음에.mp3").standardizedFileURL.path
+        )
+        XCTAssertEqual(
+            tracks[0].lrcURL?.standardizedFileURL.path,
+            root.appendingPathComponent("가요/ㄱ/김광석/서른즈음에.lrc").standardizedFileURL.path
+        )
+        XCTAssertNil(tracks[1].lrcURL)
+        XCTAssertEqual(tracks[0].artist, "김광석")
+        XCTAssertNil(tracks[1].artist)
+        XCTAssertEqual(tracks[2].folderPath, "Pop")
+        XCTAssertEqual(tracks[2].ext, "M4A")
+        XCTAssertEqual(tracks[3].folderPath, "루트")
+
+        // 2) 폴더 트리 · 가수 인덱스 · 로컬 캐시용 메타데이터 복원
+        let restored = AudioPlayerStore.buildLibrary(fromSSDIndex: index, rootURL: root)
+        XCTAssertEqual(restored.tracks.count, 4)
+        XCTAssertEqual(restored.prepared.tracksById.count, 4)
+        XCTAssertEqual(restored.prepared.trackIdsByFolder["가요/ㄱ/김광석"]?.count, 2)
+        XCTAssertEqual(restored.prepared.trackIdsByFolder["Pop"]?.count, 1)
+        XCTAssertEqual(restored.prepared.trackIdsByFolder["루트"]?.count, 1)
+
+        let tree = restored.prepared.folderTree
+        XCTAssertEqual(tree.count, 2)
+        let korean = try XCTUnwrap(tree.first { $0.path == "가요" })
+        XCTAssertEqual(korean.trackCount, 2)
+        XCTAssertEqual(korean.directTrackCount, 0)
+        let genre = try XCTUnwrap(korean.children.first)
+        XCTAssertEqual(genre.path, "가요/ㄱ")
+        XCTAssertEqual(genre.name, "ㄱ")
+        XCTAssertEqual(genre.trackCount, 2)
+        XCTAssertEqual(genre.directTrackCount, 0)
+        let gwangseok = try XCTUnwrap(genre.children.first)
+        XCTAssertEqual(gwangseok.path, "가요/ㄱ/김광석")
+        XCTAssertEqual(gwangseok.name, "김광석")
+        XCTAssertEqual(gwangseok.trackCount, 2)
+        XCTAssertEqual(gwangseok.directTrackCount, 2)
+        // 루트 직속 곡은 합성 폴더 노드를 만들지 않는다.
+        XCTAssertNil(tree.first { $0.path == "루트" })
+
+        // 가수 인덱스: artist 가 있는 곡만 가수별로 묶인다.
+        XCTAssertEqual(restored.prepared.artistNameByKey["김광석"], "김광석")
+        XCTAssertEqual(AudioPlayerStore.artistKey("BTS"), "bts")
+        XCTAssertEqual(restored.prepared.tracksByArtistKey["김광석"]?.count, 1)
+        XCTAssertEqual(restored.prepared.tracksByArtistKey["bts"]?.count, 1)
+        XCTAssertEqual(restored.checkedIds, ["가요/ㄱ/김광석/서른즈음에.mp3", "Pop/BTS - Dynamite.m4a"])
+
+        // 로컬 인덱스 캐시 메타데이터
+        XCTAssertEqual(restored.cachedTracks.count, 4)
+        XCTAssertEqual(restored.cachedTracks[0].lrcRelPath, "가요/ㄱ/김광석/서른즈음에.lrc")
+        XCTAssertEqual(restored.cachedTracks[0].artistChecked, true)
+        XCTAssertNil(restored.cachedTracks[1].lrcRelPath)
+        XCTAssertNil(restored.cachedTracks[1].artistChecked)
+        XCTAssertEqual(restored.cachedTracks[2].title, "BTS - Dynamite")
+        // 복원한 캐시는 그대로 로컬 캐시 파일로 저장·재로딩할 수 있다.
+        AudioPlayerStore.saveIndexCache(
+            restored.cachedTracks,
+            rootPath: root.path,
+            rootName: root.lastPathComponent,
+            skippedFiles: restored.skipped,
+            folderMtimes: restored.folderMtimes
+        )
+        let cache = try XCTUnwrap(AudioPlayerStore.loadIndexCache(rootURL: root))
+        XCTAssertEqual(cache.tracks.count, 4)
+        XCTAssertEqual(cache.tracks[0].lrcRelPath, "가요/ㄱ/김광석/서른즈음에.lrc")
+        XCTAssertEqual(cache.folderMtimes?["가요/ㄱ/김광석"] ?? -1, 1_789_999_000, accuracy: 0.0001)
+        XCTAssertEqual(cache.skippedFiles?.first?.path, "Pop/0바이트.mp3")
+
+        // 불량 파일(경로 문자열)은 기본 사유와 함께 복원된다.
+        XCTAssertEqual(restored.skipped.map { $0.path }, ["Pop/0바이트.mp3"])
+        XCTAssertEqual(restored.skipped.first?.reason, SSDIndexSync.skippedReasonFromIndex)
+        XCTAssertEqual(restored.folderMtimes["루트"] ?? -1, 1_790_000_000, accuracy: 0.0001)
+    }
+
+    func testSSDIndexWriteReadAndMakeFileFromTracks() throws {
+        let root = try makeTempDirectory(prefix: "SSDIndexFile")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let outside = try makeTempDirectory(prefix: "SSDIndexOutside")
+        defer { try? FileManager.default.removeItem(at: outside) }
+
+        func track(_ rel: String, folder: String, artist: String? = nil, lrcRel: String? = nil) -> TrackItem {
+            let name = (rel as NSString).lastPathComponent
+            let base = (name as NSString).deletingPathExtension
+            let ext = (name as NSString).pathExtension.uppercased()
+            var lrcURL: URL? = nil
+            if let lrcRel {
+                lrcURL = root.appendingPathComponent(lrcRel)
+            }
+            return TrackItem(
+                id: rel,
+                fileURL: root.appendingPathComponent(rel),
+                name: name,
+                title: base,
+                folderPath: folder,
+                ext: ext,
+                lrcURL: lrcURL,
+                lrcLines: [],
+                artist: artist
+            )
+        }
+
+        let tracks = [
+            track("가요/ㄱ/김광석/서른즈음에.mp3", folder: "가요/ㄱ/김광석", artist: "김광석", lrcRel: "가요/ㄱ/김광석/서른즈음에.lrc"),
+            track("가요/ㄱ/김광석/먼지가 되어.flac", folder: "가요/ㄱ/김광석"),
+            track("Pop/BTS - Dynamite.m4a", folder: "Pop", artist: "BTS"),
+            track("루트곡.mp3", folder: "루트")
+        ]
+        let skipped = [
+            SkippedFile(path: "Pop/0바이트.mp3", reason: "0바이트 파일"),
+            SkippedFile(path: "Pop/링크.mp3", reason: "심볼릭 링크")
+        ]
+        let mtimes: [String: Double] = ["루트": 1_790_000_000.5, "Pop": 1_789_999_000.25]
+        let file = SSDIndexSync.makeFile(
+            tracks: tracks,
+            skipped: skipped,
+            folderMtimes: mtimes,
+            rootPath: root.path,
+            updatedAt: 1_790_000_001.0
+        )
+        XCTAssertEqual(file.version, 1)
+        XCTAssertEqual(file.updatedAt, 1_790_000_001.0, accuracy: 0)
+        XCTAssertEqual(file.tracks.count, 4)
+        XCTAssertEqual(file.tracks[0].id, "가요/ㄱ/김광석/서른즈음에.mp3")
+        XCTAssertEqual(file.tracks[0].folderPath, "가요/ㄱ/김광석")
+        XCTAssertEqual(file.tracks[0].ext, "MP3")
+        XCTAssertEqual(file.tracks[0].artist, "김광석")
+        XCTAssertTrue(file.tracks[0].hasLrc)
+        XCTAssertEqual(file.tracks[0].lrcPath, "가요/ㄱ/김광석/서른즈음에.lrc")
+        XCTAssertFalse(file.tracks[1].hasLrc)
+        XCTAssertNil(file.tracks[1].lrcPath)
+        XCTAssertFalse(file.tracks[2].hasLrc)
+        XCTAssertEqual(file.tracks[3].folderPath, "루트")
+        XCTAssertEqual(file.skippedFiles, ["Pop/0바이트.mp3", "Pop/링크.mp3"])
+        XCTAssertEqual(file.folderMtimes["Pop"] ?? -1, 1_789_999_000.25, accuracy: 0.0001)
+
+        // SSD 루트 밖의 lrcURL 은 상대 경로를 만들 수 없으므로 hasLrc=false 로 기록된다.
+        var outsideTrack = tracks[1]
+        outsideTrack.lrcURL = outside.appendingPathComponent("먼지가 되어.lrc")
+        let fileOutside = SSDIndexSync.makeFile(
+            tracks: [outsideTrack], skipped: [], folderMtimes: [:], rootPath: root.path, updatedAt: 1
+        )
+        XCTAssertFalse(fileOutside.tracks[0].hasLrc)
+        XCTAssertNil(fileOutside.tracks[0].lrcPath)
+
+        // 실제 파일 쓰기/읽기 (SSD 루트의 SSDAudio_index.json, 숨김 파일 아님)
+        XCTAssertNil(SSDIndexSync.read(from: root))
+        XCTAssertTrue(SSDIndexSync.write(file, to: root))
+        let fileURL = root.appendingPathComponent("SSDAudio_index.json")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fileURL.path))
+        XCTAssertFalse(fileURL.lastPathComponent.hasPrefix("."))
+        let readBack = try XCTUnwrap(SSDIndexSync.read(from: root))
+        XCTAssertEqual(readBack, file)
+
+        // 파일에서 복원한 TrackItem 의 URL 은 원래 경로와 같아 바로 재생·가사 로드가 가능하다.
+        let restored = SSDIndexSync.restoreTracks(readBack, rootURL: root)
+        XCTAssertEqual(restored[0].fileURL.standardizedFileURL.path, tracks[0].fileURL.standardizedFileURL.path)
+        XCTAssertEqual(restored[0].lrcURL?.standardizedFileURL.path, tracks[0].lrcURL?.standardizedFileURL.path)
+        XCTAssertNil(restored[1].lrcURL)
+    }
 }
