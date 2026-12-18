@@ -46,6 +46,7 @@ import androidx.compose.ui.zIndex
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.ssdaudio.android.core.Playlist
 import com.ssdaudio.android.core.TrackItem
 import com.ssdaudio.android.player.PlayerViewModel
@@ -88,6 +89,7 @@ private fun LibraryOverview(
     var showNewDialog by remember { mutableStateOf(false) }
     var newName by remember { mutableStateOf("") }
     var pendingDelete by remember { mutableStateOf<Playlist?>(null) }
+    var showCleanup by remember { mutableStateOf(false) }
 
     val favoriteTracks = remember(vm.favorites, vm.libraryVersion) { vm.favoriteTracks() }
 
@@ -95,6 +97,52 @@ private fun LibraryOverview(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(bottom = 16.dp)
     ) {
+        item(key = "ssd-sync-card") {
+            SsdSyncCard(vm)
+        }
+        item(key = "playback-settings-card") {
+            HifiCard(Modifier.padding(horizontal = 12.dp, vertical = 6.dp)) {
+                Column(Modifier.padding(vertical = 8.dp)) {
+                    Text(
+                        "재생 설정",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = HifiIvory,
+                        modifier = Modifier.padding(horizontal = 14.dp)
+                    )
+                    PlaybackSettingsSection(vm)
+                }
+            }
+        }
+        item(key = "cleanup-entry") {
+            HifiCard(
+                Modifier
+                    .padding(horizontal = 12.dp, vertical = 6.dp)
+                    .clickable { showCleanup = true }
+            ) {
+                Row(
+                    modifier = Modifier.padding(14.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("🧹", fontSize = 20.sp)
+                    Spacer(Modifier.width(10.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            "라이브러리 정리 도우미",
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = HifiIvory
+                        )
+                        Text(
+                            "중복 의심 곡 · 가사/아티스트 없는 곡 · 불량 파일 통계",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = HifiMuted
+                        )
+                    }
+                    Text("›", color = ChampagneGold, fontSize = 20.sp)
+                }
+            }
+        }
         item(key = "favorites-header") {
             SectionHeader("즐겨찾기")
         }
@@ -245,6 +293,10 @@ private fun LibraryOverview(
                 }
             }
         )
+    }
+
+    if (showCleanup) {
+        LibraryCleanupSheet(vm = vm, onDismiss = { showCleanup = false })
     }
 }
 

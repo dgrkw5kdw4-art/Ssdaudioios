@@ -2,6 +2,7 @@ package com.ssdaudio.android.ui
 
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -17,6 +18,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
@@ -32,6 +34,7 @@ import androidx.compose.material.icons.filled.Shuffle
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.SkipPrevious
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -39,6 +42,7 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -49,6 +53,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
@@ -69,7 +74,8 @@ import com.ssdaudio.android.player.PlayerViewModel
 fun FullPlayerSheet(
     vm: PlayerViewModel,
     onDismiss: () -> Unit,
-    onAddToPlaylist: (TrackItem) -> Unit
+    onAddToPlaylist: (TrackItem) -> Unit,
+    onOpenDriveMode: () -> Unit = {}
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var showLyrics by remember { mutableStateOf(false) }
@@ -77,7 +83,8 @@ fun FullPlayerSheet(
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
-        sheetState = sheetState
+        sheetState = sheetState,
+        containerColor = HifiGunmetal
     ) {
         Column(
             modifier = Modifier
@@ -87,12 +94,23 @@ fun FullPlayerSheet(
                 .padding(bottom = 20.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            Text(
-                "재생 중",
-                style = MaterialTheme.typography.labelLarge,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            Spacer(Modifier.height(14.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Spacer(Modifier.size(76.dp))
+                Text(
+                    "재생 중",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = ChampagneSoft,
+                    modifier = Modifier.weight(1f),
+                    textAlign = TextAlign.Center
+                )
+                TextButton(onClick = onOpenDriveMode) {
+                    Text("🚗 드라이브", fontSize = 12.sp, color = ChampagneGold, fontWeight = FontWeight.SemiBold)
+                }
+            }
+            Spacer(Modifier.height(10.dp))
 
             if (track == null) {
                 Box(
@@ -118,31 +136,40 @@ fun FullPlayerSheet(
                 return@Column
             }
 
-            // 큰 앨범 커버 (없으면 음표 플레이스홀더)
+            // 큰 앨범 커버 (없으면 음표 플레이스홀더) — 얇은 골드/메탈릭 베젤 프레임
             val artwork = vm.currentArtwork
-            if (artwork != null) {
-                Image(
-                    bitmap = artwork,
-                    contentDescription = "앨범 커버",
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier
-                        .size(260.dp)
-                        .clip(RoundedCornerShape(18.dp))
-                )
-            } else {
-                Box(
-                    modifier = Modifier
-                        .size(260.dp)
-                        .clip(RoundedCornerShape(18.dp))
-                        .background(MaterialTheme.colorScheme.surfaceVariant),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        Icons.Filled.MusicNote,
-                        contentDescription = "앨범 커버 없음",
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(84.dp)
+            val bezelBrush = Brush.linearGradient(
+                listOf(ChampagneGold, HifiBorder, ChampagneSoft, HifiBorder, ChampagneGold)
+            )
+            Box(
+                modifier = Modifier
+                    .border(1.dp, bezelBrush, RoundedCornerShape(22.dp))
+                    .padding(5.dp)
+            ) {
+                if (artwork != null) {
+                    Image(
+                        bitmap = artwork,
+                        contentDescription = "앨범 커버",
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .size(250.dp)
+                            .clip(RoundedCornerShape(18.dp))
                     )
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .size(250.dp)
+                            .clip(RoundedCornerShape(18.dp))
+                            .background(HifiBrushed),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            Icons.Filled.MusicNote,
+                            contentDescription = "앨범 커버 없음",
+                            tint = HifiMuted,
+                            modifier = Modifier.size(84.dp)
+                        )
+                    }
                 }
             }
             Spacer(Modifier.height(16.dp))
@@ -151,6 +178,7 @@ fun FullPlayerSheet(
                 text = track.title,
                 style = MaterialTheme.typography.titleLarge,
                 fontWeight = FontWeight.Bold,
+                color = HifiIvory,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
                 textAlign = TextAlign.Center
@@ -159,18 +187,20 @@ fun FullPlayerSheet(
             Text(
                 text = track.artist ?: "알 수 없는 가수",
                 style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                color = HifiMuted,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
             Text(
                 text = track.folderPath,
                 style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                color = HifiMuted,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
-            Spacer(Modifier.height(14.dp))
+            Spacer(Modifier.height(8.dp))
+            FormatBadge(track.ext)
+            Spacer(Modifier.height(12.dp))
 
             // 시크바 + 현재/전체 시간
             val duration = vm.durationMs
@@ -233,21 +263,30 @@ fun FullPlayerSheet(
                     Icon(
                         Icons.Filled.SkipPrevious,
                         contentDescription = "이전 곡",
+                        tint = HifiIvory,
                         modifier = Modifier.size(38.dp)
                     )
                 }
-                IconButton(onClick = { vm.togglePlayPause() }, modifier = Modifier.size(72.dp)) {
-                    Icon(
-                        imageVector = if (vm.isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
-                        contentDescription = if (vm.isPlaying) "일시정지" else "재생",
-                        tint = IndigoAccent,
-                        modifier = Modifier.size(60.dp)
-                    )
+                Box(
+                    modifier = Modifier
+                        .size(78.dp)
+                        .border(1.5.dp, ChampagneGold.copy(alpha = 0.8f), CircleShape),
+                    contentAlignment = Alignment.Center
+                ) {
+                    IconButton(onClick = { vm.togglePlayPause() }, modifier = Modifier.size(72.dp)) {
+                        Icon(
+                            imageVector = if (vm.isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+                            contentDescription = if (vm.isPlaying) "일시정지" else "재생",
+                            tint = ChampagneGold,
+                            modifier = Modifier.size(56.dp)
+                        )
+                    }
                 }
                 IconButton(onClick = { vm.playNext() }, modifier = Modifier.size(56.dp)) {
                     Icon(
                         Icons.Filled.SkipNext,
                         contentDescription = "다음 곡",
+                        tint = HifiIvory,
                         modifier = Modifier.size(38.dp)
                     )
                 }
@@ -303,7 +342,7 @@ fun FullPlayerSheet(
                     Text(
                         "이 곡과 매칭되는 가사가 없습니다.",
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = HifiMuted,
                         modifier = Modifier.padding(vertical = 12.dp)
                     )
                 } else {
@@ -329,7 +368,7 @@ fun FullPlayerSheet(
                                 text = line.text,
                                 fontSize = if (active) 17.sp else 14.sp,
                                 fontWeight = if (active) FontWeight.Bold else FontWeight.Normal,
-                                color = if (active) Color.White else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.75f),
+                                color = if (active) ChampagneGold else HifiMuted.copy(alpha = 0.75f),
                                 textAlign = TextAlign.Center,
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -344,6 +383,10 @@ fun FullPlayerSheet(
                     }
                 }
             }
+
+            Spacer(Modifier.height(8.dp))
+            HorizontalDivider(color = HifiBorder, thickness = 1.dp)
+            PlaybackSettingsSection(vm)
         }
     }
 }

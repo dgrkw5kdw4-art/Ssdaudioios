@@ -4,6 +4,7 @@ import android.app.Application
 import android.content.ComponentName
 import android.content.Context
 import android.net.Uri
+import android.os.SystemClock
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -22,11 +23,14 @@ import androidx.media3.session.SessionToken
 import com.google.common.util.concurrent.ListenableFuture
 import com.ssdaudio.android.core.ArtistIndex
 import com.ssdaudio.android.core.ArtistSummary
+import com.ssdaudio.android.core.Crossfade
 import com.ssdaudio.android.core.FolderNode
 import com.ssdaudio.android.core.FolderTree
 import com.ssdaudio.android.core.IndexCacheCodec
 import com.ssdaudio.android.core.LibraryIndexCache
 import com.ssdaudio.android.core.LibraryOps
+import com.ssdaudio.android.core.LibrarySync
+import com.ssdaudio.android.core.SSDLibraryFile
 import com.ssdaudio.android.core.LrcLine
 import com.ssdaudio.android.core.LrcParser
 import com.ssdaudio.android.core.PlaybackQueue
@@ -112,6 +116,19 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     var lrcLinesByTrack by mutableStateOf<Map<String, List<LrcLine>>>(emptyMap())
         private set
 
+    // ── 재생 설정 (음량 평준화 · 크로스페이드) ──────────────────────────────
+    var normalizeVolume by mutableStateOf(false)
+        private set
+    var crossfadeSeconds by mutableIntStateOf(0)
+        private set
+
+    // ── SSD 보관함 동기화 (SSDAudio_library.json) ──────────────────────────
+    /** 마지막 SSD 동기화 시각 (epoch ms, 0이면 아직 없음) */
+    var lastLibrarySyncAt by mutableStateOf(0L)
+        private set
+    var librarySyncMessage by mutableStateOf<String?>(null)
+        private set
+
     private var controllerFuture: ListenableFuture<MediaController>? = null
     private var controller: MediaController? = null
     private var connectedTreeUri: Uri? = null
@@ -140,6 +157,16 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     private var consecutivePlaybackFailures = 0
     private var playbackEntryGeneration = 0
     private var artworkJob: Job? = null
+
+    // 크로스페이드 페이드 상태
+    private var fadeInTrackId: String? = null
+    private var fadeInStartMs: Long = 0L
+    private var lastCrossfadeVolume: Float = -1f
+
+    // SSD 보관함 동기화 상태
+    private var autoSyncJob: Job? = null
+    private var ssdReadOnly = false
+    private var libraryUpdatedAtMs: Long = 0L
 
     // 블루투스 이어버드·잠금화면의 다음/이전 곡 명령 브리지 핸들러
     private val nextBridgeHandler: () -> Unit = {
@@ -262,6 +289,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                     val d = c.duration
                     if (d > 0) durationMs = d
                     updateActiveLyric()
+                    updateCrossfadeVolume()
                 }
             }
         }
@@ -429,6 +457,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             statusMessage = status
             isScanning = false
             startBackgroundTagIndexing()
+            autoMergeLibraryFromSSD(treeUri)
         }
     }
 
@@ -493,12 +522,15 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             if (skippedFiles.isNotEmpty()) status += " · 불량 ${skippedFiles.size}건 스킵"
             statusMessage = status
             isScanning = false
+            ssdReadOnly = false
+            autoMergeLibraryFromSSD(treeUri)
             return
         }
 
         scanGeneration += 1
         val generation = scanGeneration
         connectedTreeUri = treeUri
+        ssdReadOnly = false
         isScanning = true
 
         viewModelScope.launch {
@@ -661,6 +693,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                 statusMessage = statusMessage + " · 불량 ${outcome.skipped.size}건 스킵"
             }
             startBackgroundTagIndexing()
+            autoMergeLibraryFromSSD(treeUri)
         }
     }
 
@@ -863,6 +896,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         activeLyricIndex = -1
         parsedLyrics.clear()
         lrcLinesByTrack = emptyMap()
+        resetFadeVolume()
     }
 
     // ── 보관함 조회·변경 ─────────────────────────────────────────────────
@@ -891,57 +925,303 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
 
     fun toggleFavorite(trackId: String) {
         favorites = LibraryOps.toggleFavorite(favorites, trackId)
-        saveLibrary()
+        saveLibrary(syncToSSD = true)
     }
 
     fun createPlaylist(name: String): Playlist? {
         val (updated, created) = LibraryOps.createPlaylist(playlists, name)
         if (created != null) {
             playlists = updated
-            saveLibrary()
+            saveLibrary(syncToSSD = true)
         }
         return created
     }
 
     fun renamePlaylist(id: String, newName: String) {
         playlists = LibraryOps.renamePlaylist(playlists, id, newName)
-        saveLibrary()
+        saveLibrary(syncToSSD = true)
     }
 
     fun deletePlaylist(id: String) {
         playlists = LibraryOps.deletePlaylist(playlists, id)
-        saveLibrary()
+        saveLibrary(syncToSSD = true)
     }
 
     fun toggleTrackInPlaylist(trackId: String, playlistId: String) {
         playlists = LibraryOps.toggleTrack(playlists, trackId, playlistId)
-        saveLibrary()
+        saveLibrary(syncToSSD = true)
     }
 
     fun removeTrackFromPlaylist(playlistId: String, index: Int) {
         playlists = LibraryOps.removeTrackAt(playlists, playlistId, index)
-        saveLibrary()
+        saveLibrary(syncToSSD = true)
     }
 
     fun movePlaylistTrack(playlistId: String, fromIndex: Int, toIndex: Int) {
         playlists = LibraryOps.moveTrack(playlists, playlistId, fromIndex, toIndex)
-        saveLibrary()
+        saveLibrary(syncToSSD = true)
     }
 
     private fun loadSavedLibrary() {
-        val data = IndexCacheCodec.decodeSaved(libraryPrefs.getString(KEY_LIBRARY, null)) ?: return
-        favorites = data.favorites.toSet()
-        playlists = data.playlists
-        lrcOffsets = data.lrcOffsets
+        normalizeVolume = libraryPrefs.getBoolean(KEY_NORMALIZE_VOLUME, false)
+        crossfadeSeconds = Crossfade.normalizeSeconds(libraryPrefs.getInt(KEY_CROSSFADE_SECONDS, 0))
+        lastLibrarySyncAt = libraryPrefs.getLong(KEY_LAST_SYNC_AT, 0L)
+        libraryUpdatedAtMs = libraryPrefs.getLong(KEY_LIBRARY_UPDATED_AT, 0L)
+        PlaybackFxBridge.normalizeEnabled = normalizeVolume
+        val data = IndexCacheCodec.decodeSaved(libraryPrefs.getString(KEY_LIBRARY, null))
+        if (data != null) {
+            favorites = data.favorites.toSet()
+            playlists = data.playlists
+            lrcOffsets = data.lrcOffsets
+        }
     }
 
-    private fun saveLibrary() {
+    /**
+     * 로컬 보관함(즐겨찾기·플레이리스트·가사 오프셋)을 SharedPreferences 에 저장한다.
+     * [syncToSSD] 가 true(즐겨찾기·플레이리스트 변경)이면 SSD 가 연결되어 있을 때
+     * SSDAudio_library.json 도 백그라운드에서 갱신한다. (읽기 전용 SSD 는 조용히 건너뜀)
+     */
+    private fun saveLibrary(syncToSSD: Boolean = false) {
         val payload = SavedLibraryData(
             favorites = favorites.toList(),
             playlists = playlists,
             lrcOffsets = lrcOffsets
         )
-        libraryPrefs.edit().putString(KEY_LIBRARY, IndexCacheCodec.encodeSaved(payload)).apply()
+        val editor = libraryPrefs.edit()
+            .putString(KEY_LIBRARY, IndexCacheCodec.encodeSaved(payload))
+        if (syncToSSD) {
+            val now = System.currentTimeMillis()
+            libraryUpdatedAtMs = now
+            editor.putLong(KEY_LIBRARY_UPDATED_AT, now)
+        }
+        editor.apply()
+        if (syncToSSD) scheduleLibraryAutoWriteToSSD()
+    }
+
+    // ── SSD 보관함 동기화 (SSDAudio_library.json) ──────────────────────────
+
+    private fun currentSSDLibraryFile(updatedAtSeconds: Double): SSDLibraryFile = LibrarySync.makeFile(
+        favorites = favorites,
+        playlists = playlists,
+        updatedAt = updatedAtSeconds
+    )
+
+    private fun writeLibraryToSSD(treeUri: Uri, file: SSDLibraryFile): Boolean =
+        saf.writeRootTextFile(treeUri, LibrarySync.FILE_NAME, LibrarySync.encode(file))
+
+    /** 플레이리스트·즐겨찾기 변경 후 SSD 가 연결되어 있으면 0.4초 디바운스로 자동 저장한다. */
+    private fun scheduleLibraryAutoWriteToSSD() {
+        val treeUri = connectedTreeUri ?: return
+        if (ssdReadOnly) return
+        autoSyncJob?.cancel()
+        val file = currentSSDLibraryFile(libraryUpdatedAtMs / 1000.0)
+        autoSyncJob = viewModelScope.launch {
+            delay(400)
+            val ok = withContext(Dispatchers.IO) { writeLibraryToSSD(treeUri, file) }
+            if (connectedTreeUri != treeUri) return@launch
+            if (ok) {
+                val now = System.currentTimeMillis()
+                lastLibrarySyncAt = now
+                libraryPrefs.edit().putLong(KEY_LAST_SYNC_AT, now).apply()
+                librarySyncMessage = "SSD에 자동 저장됨"
+            } else {
+                ssdReadOnly = true
+                librarySyncMessage = "SSD가 읽기 전용이라 동기화를 건너뛰었습니다."
+            }
+        }
+    }
+
+    /** [SSD에 저장]: 현재 즐겨찾기·플레이리스트를 SSD 루트의 SSDAudio_library.json 에 쓴다. */
+    fun saveLibraryToSSD() {
+        val treeUri = connectedTreeUri
+        if (treeUri == null) {
+            librarySyncMessage = "SSD가 연결되어 있지 않습니다."
+            return
+        }
+        val nowMs = System.currentTimeMillis()
+        val file = currentSSDLibraryFile(nowMs / 1000.0)
+        librarySyncMessage = "SSD에 저장 중..."
+        viewModelScope.launch {
+            val ok = withContext(Dispatchers.IO) { writeLibraryToSSD(treeUri, file) }
+            if (ok) {
+                ssdReadOnly = false
+                libraryUpdatedAtMs = nowMs
+                lastLibrarySyncAt = nowMs
+                libraryPrefs.edit()
+                    .putLong(KEY_LIBRARY_UPDATED_AT, nowMs)
+                    .putLong(KEY_LAST_SYNC_AT, nowMs)
+                    .apply()
+                librarySyncMessage = "SSD에 저장 완료 (플레이리스트 ${playlists.size} · 즐겨찾기 ${favorites.size})"
+            } else {
+                ssdReadOnly = true
+                librarySyncMessage = "SSD에 쓸 수 없어 저장을 건너뛰었습니다 (읽기 전용)."
+            }
+        }
+    }
+
+    /** [SSD에서 불러오기]: SSD 루트의 SSDAudio_library.json 을 읽어 로컬과 합집합 병합한다. */
+    fun loadLibraryFromSSD() {
+        val treeUri = connectedTreeUri
+        if (treeUri == null) {
+            librarySyncMessage = "SSD가 연결되어 있지 않습니다."
+            return
+        }
+        librarySyncMessage = "SSD에서 불러오는 중..."
+        viewModelScope.launch {
+            val text = withContext(Dispatchers.IO) {
+                saf.readRootTextFile(treeUri, LibrarySync.FILE_NAME)
+            }
+            val remote = LibrarySync.decode(text)
+            if (remote == null) {
+                librarySyncMessage = if (text == null) {
+                    "SSD에 SSDAudio_library.json 파일이 없습니다."
+                } else {
+                    "SSDAudio_library.json 형식을 읽을 수 없습니다."
+                }
+                return@launch
+            }
+            applyRemoteLibrary(treeUri, remote, writeBack = true, prefix = "SSD에서 불러왔습니다")
+        }
+    }
+
+    /** SSD 연결/스캔 완료 후: SSD 파일이 로컬보다 최신이거나 로컬이 비어 있으면 자동 병합한다. */
+    private fun autoMergeLibraryFromSSD(treeUri: Uri) {
+        ssdReadOnly = false
+        viewModelScope.launch {
+            val text = withContext(Dispatchers.IO) {
+                saf.readRootTextFile(treeUri, LibrarySync.FILE_NAME)
+            }
+            val remote = LibrarySync.decode(text) ?: return@launch
+            if (LibrarySync.isEmpty(remote)) return@launch
+            if (connectedTreeUri != treeUri) return@launch
+            val localIsEmpty = favorites.isEmpty() && playlists.isEmpty()
+            val local = currentSSDLibraryFile(libraryUpdatedAtMs / 1000.0)
+            if (LibrarySync.shouldLoadRemote(local, remote, localIsEmpty)) {
+                applyRemoteLibrary(
+                    treeUri,
+                    remote,
+                    writeBack = true,
+                    prefix = "SSD 라이브러리를 자동 병합했습니다"
+                )
+            }
+        }
+    }
+
+    private fun applyRemoteLibrary(
+        treeUri: Uri,
+        remote: SSDLibraryFile,
+        writeBack: Boolean,
+        prefix: String
+    ) {
+        val local = currentSSDLibraryFile(libraryUpdatedAtMs / 1000.0)
+        val nowMs = System.currentTimeMillis()
+        val merged = LibrarySync.merge(local, remote, nowMs / 1000.0)
+        favorites = merged.favorites.toSet()
+        playlists = merged.playlists
+        libraryUpdatedAtMs = nowMs
+        val payload = SavedLibraryData(
+            favorites = favorites.toList(),
+            playlists = playlists,
+            lrcOffsets = lrcOffsets
+        )
+        libraryPrefs.edit()
+            .putString(KEY_LIBRARY, IndexCacheCodec.encodeSaved(payload))
+            .putLong(KEY_LIBRARY_UPDATED_AT, nowMs)
+            .putLong(KEY_LAST_SYNC_AT, nowMs)
+            .apply()
+        lastLibrarySyncAt = nowMs
+        librarySyncMessage = "$prefix (플레이리스트 ${playlists.size} · 즐겨찾기 ${favorites.size})"
+        if (writeBack) {
+            val outFile = currentSSDLibraryFile(nowMs / 1000.0)
+            viewModelScope.launch {
+                val ok = withContext(Dispatchers.IO) { writeLibraryToSSD(treeUri, outFile) }
+                if (!ok) {
+                    ssdReadOnly = true
+                    librarySyncMessage = "$prefix · SSD가 읽기 전용이라 병합 결과는 기기에만 저장했습니다."
+                }
+            }
+        }
+    }
+
+    // ── 재생 설정 (음량 평준화 · 크로스페이드) ──────────────────────────────
+
+    fun updateNormalizeVolume(enabled: Boolean) {
+        normalizeVolume = enabled
+        libraryPrefs.edit().putBoolean(KEY_NORMALIZE_VOLUME, enabled).apply()
+        PlaybackFxBridge.normalizeEnabled = enabled
+        lastCrossfadeVolume = -1f
+        updateCrossfadeVolume()
+    }
+
+    fun updateCrossfadeSeconds(seconds: Int) {
+        val valid = Crossfade.normalizeSeconds(seconds)
+        crossfadeSeconds = valid
+        libraryPrefs.edit().putInt(KEY_CROSSFADE_SECONDS, valid).apply()
+        fadeInTrackId = null
+        fadeInStartMs = 0L
+        lastCrossfadeVolume = -1f
+        updateCrossfadeVolume()
+    }
+
+    private fun baseVolume(): Float = if (normalizeVolume) NORMALIZED_BASE_VOLUME else 1.0f
+
+    /** 현재 시각 기준 페이드 계수 (페이드인 × 페이드아웃). 크로스페이드가 꺼져 있으면 1. */
+    private fun currentFadeFactor(): Float {
+        val cfMs = crossfadeSeconds * 1000L
+        if (cfMs <= 0L) return 1f
+        var factor = 1f
+        val fadeId = fadeInTrackId
+        if (fadeId != null && fadeId == (queue.currentId ?: currentTrack?.id)) {
+            val elapsed = SystemClock.elapsedRealtime() - fadeInStartMs
+            factor = Crossfade.fadeInFactor(elapsed, cfMs)
+            if (factor >= 1f) {
+                fadeInTrackId = null
+                fadeInStartMs = 0L
+            }
+        }
+        val c = controller
+        if (c != null && c.isPlaying) {
+            val dur = if (c.duration > 0) c.duration else durationMs
+            val pos = c.currentPosition.coerceAtLeast(0L)
+            val remaining = dur - pos
+            // 아주 짧은 곡(크로스페이드 2배 이하)은 페이드아웃을 생략해 곡 전체가 묻히지 않게 한다.
+            if (dur > cfMs * 2 && remaining in 1..cfMs) {
+                factor = minOf(factor, Crossfade.fadeOutFactor(remaining, cfMs))
+            }
+        }
+        return factor
+    }
+
+    private fun updateCrossfadeVolume() {
+        val vol = (baseVolume() * currentFadeFactor()).coerceIn(0f, 1f)
+        if (lastCrossfadeVolume < 0f || kotlin.math.abs(vol - lastCrossfadeVolume) > 0.004f ||
+            (vol >= 1f && lastCrossfadeVolume < 1f)
+        ) {
+            lastCrossfadeVolume = vol
+            PlaybackFxBridge.setVolume(vol)
+        }
+    }
+
+    /** 수동 다음/이전/새 재생: 페이드 없이 즉시 기본 볼륨으로 전환한다. */
+    private fun resetFadeVolume() {
+        fadeInTrackId = null
+        fadeInStartMs = 0L
+        val vol = baseVolume()
+        lastCrossfadeVolume = vol
+        PlaybackFxBridge.setVolume(vol)
+    }
+
+    /** 자동으로 다음 곡이 시작될 때(곡 종료): 크로스페이드가 켜져 있으면 0 볼륨에서 페이드인한다. */
+    private fun startFadeInForCurrentTrack() {
+        val cfMs = crossfadeSeconds * 1000L
+        if (cfMs > 0L) {
+            fadeInTrackId = queue.currentId ?: currentTrack?.id
+            fadeInStartMs = SystemClock.elapsedRealtime()
+            lastCrossfadeVolume = 0f
+            PlaybackFxBridge.setVolume(0f)
+        } else {
+            resetFadeVolume()
+        }
     }
 
     // ── 재생 제어 ────────────────────────────────────────────────────────
@@ -1010,6 +1290,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             if (gen != playRequestGeneration) return@launch
             queue.playAll(ids)
             shuffle = false
+            resetFadeVolume()
             playCurrentQueueEntry()
         }
     }
@@ -1031,6 +1312,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             val index = queue.shufflePlay(ids)
             if (index < 0) return@launch
             shuffle = true
+            resetFadeVolume()
             playCurrentQueueEntry()
         }
     }
@@ -1054,6 +1336,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             if (gen != playRequestGeneration) return@launch
             queue.playAtIndex(prepared.first, prepared.second)
             shuffle = queue.shuffle
+            resetFadeVolume()
             playCurrentQueueEntry()
         }
     }
@@ -1066,6 +1349,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         }
         if (c.mediaItemCount == 0) {
             if (queue.currentId != null) {
+                resetFadeVolume()
                 playCurrentQueueEntry(0L)
                 return
             }
@@ -1077,7 +1361,12 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             }
             return
         }
-        if (c.isPlaying) c.pause() else c.play()
+        if (c.isPlaying) {
+            resetFadeVolume()
+            c.pause()
+        } else {
+            c.play()
+        }
     }
 
     fun playNext() {
@@ -1087,6 +1376,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         if (next < 0) return
         consecutivePlaybackFailures = 0
         queue.syncIndex(next)
+        resetFadeVolume()
         playCurrentQueueEntry()
     }
 
@@ -1097,6 +1387,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         if (prev < 0) return
         consecutivePlaybackFailures = 0
         queue.syncIndex(prev)
+        resetFadeVolume()
         playCurrentQueueEntry()
     }
 
@@ -1107,6 +1398,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         c.seekTo(clamped)
         positionMs = clamped
         updateActiveLyric()
+        updateCrossfadeVolume()
     }
 
     fun toggleShuffle() {
@@ -1125,12 +1417,14 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     private fun onTrackEnded() {
         if (queue.currentId == null) return
         if (queue.repeatMode == RepeatMode.ONE) {
+            startFadeInForCurrentTrack()
             playCurrentQueueEntry(0L)
             return
         }
         val next = queue.nextIndex(autoEnded = true)
         if (next < 0) return
         queue.syncIndex(next)
+        startFadeInForCurrentTrack()
         playCurrentQueueEntry(0L)
     }
 
@@ -1153,6 +1447,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             return
         }
         queue.syncIndex(next)
+        resetFadeVolume()
         playCurrentQueueEntry(0L)
     }
 
@@ -1160,6 +1455,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         mountRetryJob?.cancel()
         tagIndexJob?.cancel()
         artworkJob?.cancel()
+        autoSyncJob?.cancel()
         if (PlaybackCommandBridge.onNext === nextBridgeHandler) PlaybackCommandBridge.onNext = null
         if (PlaybackCommandBridge.onPrevious === previousBridgeHandler) PlaybackCommandBridge.onPrevious = null
         controller?.removeListener(playerListener)
@@ -1171,6 +1467,11 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
 
     companion object {
         private const val KEY_LIBRARY = "ssd_audio_saved_library_v1"
+        private const val KEY_NORMALIZE_VOLUME = "ssd_audio_normalize_volume_v1"
+        private const val KEY_CROSSFADE_SECONDS = "ssd_audio_crossfade_seconds_v1"
+        private const val KEY_LAST_SYNC_AT = "ssd_audio_last_sync_v1"
+        private const val KEY_LIBRARY_UPDATED_AT = "ssd_audio_library_updated_v1"
+        private const val NORMALIZED_BASE_VOLUME = 0.90f
         private const val MSG_PLAYER_CONNECTING = "플레이어 연결 중입니다. 잠시 후 다시 시도해 주세요."
         private const val TAG_BATCH_SIZE = 20
         private const val TAG_BATCH_YIELD_MS = 12L

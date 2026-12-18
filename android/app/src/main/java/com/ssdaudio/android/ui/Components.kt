@@ -57,7 +57,8 @@ fun SectionHeader(text: String, modifier: Modifier = Modifier) {
     Text(
         text = text,
         style = MaterialTheme.typography.labelLarge,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        color = GoldSectionLabel,
+        fontWeight = FontWeight.SemiBold,
         modifier = modifier.padding(horizontal = 12.dp, vertical = 8.dp)
     )
 }
@@ -126,7 +127,7 @@ fun TrackRow(
                     text = track.title,
                     style = MaterialTheme.typography.bodyMedium,
                     fontWeight = if (isCurrent) FontWeight.SemiBold else FontWeight.Normal,
-                    color = if (isCurrent) IndigoAccent else MaterialTheme.colorScheme.onSurface,
+                    color = if (isCurrent) ChampagneGold else HifiIvory,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f, fill = false)

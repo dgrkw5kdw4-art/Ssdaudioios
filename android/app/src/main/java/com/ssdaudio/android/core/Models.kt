@@ -52,7 +52,7 @@ data class SkippedFile(
 @Serializable
 data class Playlist(
     val id: String = UUID.randomUUID().toString(),
-    val name: String,
+    val name: String = "",
     val trackIds: List<String> = emptyList()
 )
 

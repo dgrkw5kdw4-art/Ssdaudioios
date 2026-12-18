@@ -59,14 +59,28 @@ class SafLibrary(private val context: Context) {
         context.contentResolver.persistedUriPermissions.any { it.uri == treeUri && it.isReadPermission }
 
     fun takePersistablePermission(treeUri: Uri): Boolean = try {
+        // SSD 루트에 SSDAudio_library.json 을 쓰기 위해 읽기+쓰기 권한을 모두 영속화한다.
         context.contentResolver.takePersistableUriPermission(
             treeUri,
-            Intent.FLAG_GRANT_READ_URI_PERMISSION
+            Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
         )
         true
     } catch (e: SecurityException) {
-        false
+        // 일부 제공자는 읽기 권한만 영속화할 수 있다. (읽기 전용 SSD 도 정상 동작)
+        try {
+            context.contentResolver.takePersistableUriPermission(
+                treeUri,
+                Intent.FLAG_GRANT_READ_URI_PERMISSION
+            )
+            true
+        } catch (e2: SecurityException) {
+            false
+        }
     }
+
+    /** 읽기 외에 쓰기 권한이 영속화되어 있는지 (읽기 전용으로 연결된 SSD 구분용) */
+    fun hasWritePermission(treeUri: Uri): Boolean =
+        context.contentResolver.persistedUriPermissions.any { it.uri == treeUri && it.isWritePermission }
 
     fun rootDocumentId(treeUri: Uri): String = DocumentsContract.getTreeDocumentId(treeUri)
 
@@ -95,6 +109,69 @@ class SafLibrary(private val context: Context) {
         val sameDoc = cache.rootDocId.isNotEmpty() && cache.rootDocId == treeDocId
         if (sameDoc) cache else null
     }.getOrNull()
+
+    // MARK: - SSD 루트 공용 라이브러리 파일 (SSDAudio_library.json)
+
+    /** SSD 루트(최상위 폴더)에서 [displayName] 파일의 문서 ID 를 찾는다. */
+    private fun findRootChildDocId(treeUri: Uri, displayName: String): String? = runCatching {
+        val rootDocId = rootDocumentId(treeUri)
+        val children = queryChildren(treeUri, rootDocId) ?: return null
+        children.firstOrNull { it.name == displayName }?.docId
+    }.getOrNull()
+
+    /** SSD 루트의 [displayName] 텍스트 파일을 읽는다. 파일이 없거나 접근 불가면 null. */
+    fun readRootTextFile(treeUri: Uri, displayName: String): String? = runCatching {
+        val docId = findRootChildDocId(treeUri, displayName) ?: return null
+        val docUri = buildDocumentUri(treeUri, docId)
+        context.contentResolver.openInputStream(docUri)?.use { input ->
+            input.readBytes().toString(Charsets.UTF_8)
+        }
+    }.getOrNull()
+
+    /**
+     * SSD 루트의 [displayName] 텍스트 파일을 갱신한다. 없으면 새로 만든다.
+     * 읽기 전용 SSD·권한 없음 등으로 쓸 수 없으면 예외 없이 false 를 돌려준다.
+     */
+    fun writeRootTextFile(treeUri: Uri, displayName: String, content: String): Boolean = try {
+        val rootDocId = rootDocumentId(treeUri)
+        var docId = findRootChildDocId(treeUri, displayName)
+        if (docId == null) {
+            val parentUri = buildDocumentUri(treeUri, rootDocId)
+            val created = DocumentsContract.createDocument(
+                context.contentResolver,
+                parentUri,
+                "application/json",
+                displayName
+            ) ?: return false
+            docId = DocumentsContract.getDocumentId(created)
+        }
+        val docUri = buildDocumentUri(treeUri, docId)
+        val bytes = content.toByteArray(Charsets.UTF_8)
+        var written = false
+        try {
+            val stream = context.contentResolver.openOutputStream(docUri, "wt")
+            if (stream != null) {
+                stream.use { it.write(bytes) }
+                written = true
+            }
+        } catch (e: Exception) {
+            written = false
+        }
+        if (!written) {
+            try {
+                val stream = context.contentResolver.openOutputStream(docUri, "w")
+                if (stream != null) {
+                    stream.use { it.write(bytes) }
+                    written = true
+                }
+            } catch (e: Exception) {
+                written = false
+            }
+        }
+        written
+    } catch (e: Exception) {
+        false
+    }
 
     fun rootName(treeUri: Uri): String {
         val queried = runCatching {

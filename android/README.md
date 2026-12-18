@@ -168,3 +168,10 @@ jobs:
 - iOS 버전과의 차이: iOS 는 AVFoundation 형식(`alac`, `aiff`, `caf` 포함)을 재생했지만, Android 는 ExoPlayer 가 기본 지원하는 `mp3/m4a/wav/flac/aac/ogg/opus` 를 스캔 대상으로 합니다.
 - 셔플 재생은 게으른 Fisher–Yates 순열로 같은 곡이 중복 재생되지 않도록 하며, 재생 중 셔플을 켜거나 끄면 현재 곡을 유지한 채 순서만 바꿉니다.
 - `library_index_v1.json` 캐시에는 SAF 문서를 다시 열기 위한 `docId`/`lrcDocId`, 가수(`artist`/`artistChecked`), 불량 파일 목록(`skippedFiles`), 폴더별 수정 시각(`folderMtimes`)이 저장됩니다. (앨범 커버 이미지 데이터는 저장하지 않습니다)
+
+## v4 추가 기능 (Hi-Fi 오디오 기기 스타일 UI 포함)
+- **SSD 보관함 동기화 (`SSDAudio_library.json`)**: SSD 루트에 iOS 와 100% 호환되는 공통 JSON(`version`, `updatedAt`, `favorites`, `playlists`)을 읽고 씁니다. 보관함 상단 `SSD 동기화` 카드(`SSD에 저장`/`SSD에서 불러오기`, 최근 동기화 시각)와 SSD 연결/스캔 완료 시 자동 합집합 병합, 변경 시 0.4초 디바운스 자동 저장을 지원하며 읽기 전용 SSD 는 안내 문구만 표시하고 건너뜁니다. (`SafLibrary.readRootTextFile`/`writeRootTextFile`, `core/LibrarySync.kt`)
+- **음량 평준화 · 크로스페이드**: ExoPlayer 의 `audioSessionId` 에 `LoudnessEnhancer` 를 연결하는 음량 평준화(미지원 기기는 예외를 무시하고 폴백)와 끔/2/4/6초 크로스페이드(곡 끝 페이드아웃 → 다음 곡 페이드인, 수동 전환은 즉시)를 보관함·풀스크린 플레이어에서 조절합니다. (`PlaybackFxBridge.kt`, `PlaybackService.kt`, `core/Crossfade.kt`)
+- **라이브러리 정리 도우미**: `core/LibraryAnalyzer.kt` 가 `Dispatchers.Default` 에서 O(N) 한 번의 순회로 중복 의심 곡 그룹(상위 100개 표시 + 전체 건수)과 가사/아티스트 없는 곡·불량 파일 통계를 계산합니다. 보관함 상단 `라이브러리 정리 도우미`에서 확인하고 그룹을 펼쳐 폴더 경로·확장자 확인 및 바로 재생할 수 있습니다.
+- **드라이브 모드 + 스마트 믹스**: 상단 바·풀스크린 플레이어의 🚗 버튼으로 초대형 버튼·큰 가사 1~2줄·셔플/반복 토글 화면을 열고 `FLAG_KEEP_SCREEN_ON` 으로 화면 꺼짐을 방지합니다. 폴더 탭 `스마트 믹스` 칩으로 무손실(FLAC/WAV)·가사 있는 곡·아티스트 있는 곡·MP3/FLAC/M4A 조건 전체/셔플 재생을 지원합니다. (`ui/Features.kt`, `core/SmartMix.kt`)
+- **Hi-Fi 테마**: 딥 매트 차콜·건메탈·브러시드 다크 그레이·메탈릭 보더·샴페인 골드 팔레트를 `ui/Theme.kt` 에 정의해 상단 바·탭·미니플레이어·풀스크린 플레이어(골드 베젤 앨범 커버, 오디오 포맷 뱃지, 골드 시크바·재생 버튼 링)·드라이브 모드에 적용했습니다.

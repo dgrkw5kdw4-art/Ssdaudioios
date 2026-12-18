@@ -31,6 +31,7 @@ import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -39,6 +40,8 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Tab
 import androidx.compose.material3.TabRow
+import androidx.compose.material3.TabRowDefaults
+import androidx.compose.material3.TabRowDefaults.tabIndicatorOffset
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -93,6 +96,7 @@ fun AppRoot(vm: PlayerViewModel) {
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
     var playlistTargetTrack by remember { mutableStateOf<TrackItem?>(null) }
     var showSkippedFiles by remember { mutableStateOf(false) }
+    var showDriveMode by remember { mutableStateOf(false) }
     // 불량 파일 공지 배너: 새 불량 건수가 생기면 다시 보인다.
     var dismissedNoticeCount by remember { mutableIntStateOf(-1) }
 
@@ -104,16 +108,28 @@ fun AppRoot(vm: PlayerViewModel) {
         )
     }
 
+    if (showDriveMode) {
+        DriveModeScreen(vm = vm, onClose = { showDriveMode = false })
+        return
+    }
+
     Scaffold(
-        containerColor = MaterialTheme.colorScheme.background,
+        containerColor = HifiBackground,
         topBar = {
             TopStatusBar(
                 vm = vm,
                 onConnectFolder = { folderPicker.launch(null) },
-                onShowSkippedFiles = { showSkippedFiles = true }
+                onShowSkippedFiles = { showSkippedFiles = true },
+                onOpenDriveMode = { showDriveMode = true }
             )
         },
-        bottomBar = { MiniPlayerBar(vm, onAddToPlaylist = { playlistTargetTrack = it }) }
+        bottomBar = {
+            MiniPlayerBar(
+                vm,
+                onAddToPlaylist = { playlistTargetTrack = it },
+                onOpenDriveMode = { showDriveMode = true }
+            )
+        }
     ) { innerPadding ->
         Column(
             modifier = Modifier
@@ -129,7 +145,16 @@ fun AppRoot(vm: PlayerViewModel) {
             }
             TabRow(
                 selectedTabIndex = selectedTab,
-                containerColor = MaterialTheme.colorScheme.surface
+                containerColor = HifiGunmetal,
+                contentColor = ChampagneGold,
+                indicator = { tabPositions ->
+                    if (selectedTab in tabPositions.indices) {
+                        TabRowDefaults.SecondaryIndicator(
+                            Modifier.tabIndicatorOffset(tabPositions[selectedTab]),
+                            color = ChampagneGold
+                        )
+                    }
+                }
             ) {
                 tabs.forEachIndexed { index, tab ->
                     Tab(
@@ -142,10 +167,13 @@ fun AppRoot(vm: PlayerViewModel) {
                                 contentDescription = tab.title,
                                 modifier = Modifier.size(20.dp)
                             )
-                        }
+                        },
+                        selectedContentColor = ChampagneGold,
+                        unselectedContentColor = HifiMuted
                     )
                 }
             }
+            HorizontalDivider(color = HifiBorder, thickness = 1.dp)
             Box(Modifier.fillMaxSize()) {
                 when (selectedTab) {
                     0 -> FoldersTab(vm, onAddToPlaylist = { playlistTargetTrack = it })
@@ -173,85 +201,98 @@ fun AppRoot(vm: PlayerViewModel) {
 private fun TopStatusBar(
     vm: PlayerViewModel,
     onConnectFolder: () -> Unit,
-    onShowSkippedFiles: () -> Unit
+    onShowSkippedFiles: () -> Unit,
+    onOpenDriveMode: () -> Unit
 ) {
-    Surface(color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f)) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .statusBarsPadding()
-                .padding(horizontal = 12.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Column(Modifier.weight(1f)) {
-                Text(
-                    "SSD Audio",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold
-                )
-                Text(
-                    vm.statusMessage,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-            if (vm.isScanning) {
-                CircularProgressIndicator(
-                    modifier = Modifier.size(16.dp),
-                    strokeWidth = 2.dp,
-                    color = IndigoAccent
-                )
-                Spacer(Modifier.width(4.dp))
-            }
-            if (vm.skippedFiles.isNotEmpty()) {
+    Surface(color = HifiBrushed) {
+        Column {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .statusBarsPadding()
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        "SSD Audio",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = ChampagneGold
+                    )
+                    Text(
+                        vm.statusMessage,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = HifiMuted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                if (vm.isScanning) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(16.dp),
+                        strokeWidth = 2.dp,
+                        color = ChampagneGold
+                    )
+                    Spacer(Modifier.width(4.dp))
+                }
+                if (vm.skippedFiles.isNotEmpty()) {
+                    TextButton(
+                        onClick = onShowSkippedFiles,
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                        modifier = Modifier.height(34.dp)
+                    ) {
+                        Icon(
+                            Icons.Filled.Warning,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Spacer(Modifier.width(2.dp))
+                        Text(
+                            "불량 ${vm.skippedFiles.size}",
+                            color = MaterialTheme.colorScheme.error,
+                            fontSize = 12.sp
+                        )
+                    }
+                }
                 TextButton(
-                    onClick = onShowSkippedFiles,
+                    onClick = onOpenDriveMode,
                     contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
                     modifier = Modifier.height(34.dp)
                 ) {
+                    Text("🚗", fontSize = 17.sp)
+                }
+                IconButton(
+                    onClick = { vm.reconnectSSD() },
+                    enabled = !vm.isScanning,
+                    modifier = Modifier.size(36.dp)
+                ) {
                     Icon(
-                        Icons.Filled.Warning,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.error,
-                        modifier = Modifier.size(15.dp)
-                    )
-                    Spacer(Modifier.width(2.dp))
-                    Text(
-                        "불량 ${vm.skippedFiles.size}",
-                        color = MaterialTheme.colorScheme.error,
-                        fontSize = 12.sp
+                        Icons.Filled.Refresh,
+                        contentDescription = "재연결",
+                        tint = ChampagneSoft,
+                        modifier = Modifier.size(20.dp)
                     )
                 }
+                TextButton(
+                    onClick = { vm.rescanSSD() },
+                    enabled = vm.connectedRootName != null && !vm.isScanning
+                ) {
+                    Text("재스캔", fontSize = 12.sp, color = ChampagneSoft)
+                }
+                Button(
+                    onClick = onConnectFolder,
+                    modifier = Modifier.height(34.dp),
+                    contentPadding = PaddingValues(
+                        horizontal = 10.dp,
+                        vertical = 0.dp
+                    )
+                ) {
+                    Text("폴더 연결", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                }
             }
-            IconButton(
-                onClick = { vm.reconnectSSD() },
-                enabled = !vm.isScanning,
-                modifier = Modifier.size(36.dp)
-            ) {
-                Icon(
-                    Icons.Filled.Refresh,
-                    contentDescription = "재연결",
-                    modifier = Modifier.size(20.dp)
-                )
-            }
-            TextButton(
-                onClick = { vm.rescanSSD() },
-                enabled = vm.connectedRootName != null && !vm.isScanning
-            ) {
-                Text("재스캔", fontSize = 12.sp)
-            }
-            Button(
-                onClick = onConnectFolder,
-                modifier = Modifier.height(34.dp),
-                contentPadding = PaddingValues(
-                    horizontal = 10.dp,
-                    vertical = 0.dp
-                )
-            ) {
-                Text("폴더 연결", fontSize = 12.sp)
-            }
+            HorizontalDivider(color = HifiBorder, thickness = 1.dp)
         }
     }
 }
@@ -305,7 +346,8 @@ private fun SkippedFilesSheet(vm: PlayerViewModel, onDismiss: () -> Unit) {
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
-        sheetState = sheetState
+        sheetState = sheetState,
+        containerColor = HifiGunmetal
     ) {
         Column(
             modifier = Modifier

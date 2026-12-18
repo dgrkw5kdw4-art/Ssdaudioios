@@ -47,15 +47,72 @@ struct SkippedFile: Codable, Hashable, Identifiable {
 }
 
 struct Playlist: Identifiable, Codable, Equatable {
-    var id: String = UUID().uuidString
+    var id: String
     var name: String
-    var trackIds: [String] = []
+    var trackIds: [String]
+
+    init(id: String = UUID().uuidString, name: String, trackIds: [String] = []) {
+        self.id = id
+        self.name = name
+        self.trackIds = trackIds
+    }
+
+    enum CodingKeys: String, CodingKey { case id, name, trackIds }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+        trackIds = try c.decodeIfPresent([String].self, forKey: .trackIds) ?? []
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(name, forKey: .name)
+        try c.encode(trackIds, forKey: .trackIds)
+    }
 }
 
 struct SavedLibraryData: Codable {
     var favorites: [String] = []
     var playlists: [Playlist] = []
     var lrcOffsets: [String: Double] = [:]
+}
+
+/// SSD 루트에 저장하는 공용 보관함 파일 `SSDAudio_library.json` 스키마.
+/// Android(kotlinx.serialization `SSDLibraryFile`) 과 키 이름이 100% 동일하다.
+/// - version: 파일 포맷 버전 (현재 1)
+/// - updatedAt: 마지막 수정 시각 (epoch seconds)
+/// - favorites: SSD 루트 기준 상대 경로(track.id) 목록
+/// - playlists: id / name / trackIds
+struct SSDLibraryFile: Codable, Equatable {
+    var version: Int
+    var updatedAt: Double
+    var favorites: [String]
+    var playlists: [Playlist]
+
+    init(
+        version: Int = 1,
+        updatedAt: Double = 0,
+        favorites: [String] = [],
+        playlists: [Playlist] = []
+    ) {
+        self.version = version
+        self.updatedAt = updatedAt
+        self.favorites = favorites
+        self.playlists = playlists
+    }
+
+    enum CodingKeys: String, CodingKey { case version, updatedAt, favorites, playlists }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        version = try c.decodeIfPresent(Int.self, forKey: .version) ?? 1
+        updatedAt = try c.decodeIfPresent(Double.self, forKey: .updatedAt) ?? 0
+        favorites = try c.decodeIfPresent([String].self, forKey: .favorites) ?? []
+        playlists = try c.decodeIfPresent([Playlist].self, forKey: .playlists) ?? []
+    }
 }
 
 // MARK: - 로컬 인덱스 캐시 (Application Support JSON)

@@ -22,6 +22,7 @@ import androidx.compose.material.icons.filled.RepeatOne
 import androidx.compose.material.icons.filled.Shuffle
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.SkipPrevious
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -50,7 +51,8 @@ import java.util.Locale
 @Composable
 fun MiniPlayerBar(
     vm: PlayerViewModel,
-    onAddToPlaylist: (TrackItem) -> Unit = {}
+    onAddToPlaylist: (TrackItem) -> Unit = {},
+    onOpenDriveMode: () -> Unit = {}
 ) {
     val duration = vm.durationMs
     var dragFraction by remember { mutableStateOf<Float?>(null) }
@@ -64,13 +66,15 @@ fun MiniPlayerBar(
         (dragFraction!! * duration).toLong()
     } else vm.positionMs
 
-    Surface(color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.95f)) {
+    Surface(color = HifiBrushed) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .navigationBarsPadding()
                 .padding(horizontal = 12.dp, vertical = 4.dp)
         ) {
+            HorizontalDivider(color = HifiBorder, thickness = 1.dp)
+            Spacer(Modifier.size(4.dp))
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically
@@ -218,6 +222,10 @@ fun MiniPlayerBar(
             onAddToPlaylist = { track ->
                 showFullPlayer = false
                 onAddToPlaylist(track)
+            },
+            onOpenDriveMode = {
+                showFullPlayer = false
+                onOpenDriveMode()
             }
         )
     }

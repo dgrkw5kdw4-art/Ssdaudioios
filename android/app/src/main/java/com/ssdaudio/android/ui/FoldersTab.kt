@@ -460,6 +460,9 @@ private fun FolderRoot(
                     )
                 }
             }
+            item(key = "smart-mix") {
+                SmartMixSection(vm)
+            }
             item(key = "play-shuffle-all") {
                 PlayShuffleButtons(
                     tracks = vm.tracks,

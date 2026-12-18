@@ -2,6 +2,7 @@ package com.ssdaudio.android.player
 
 import android.app.PendingIntent
 import android.content.Intent
+import android.media.audiofx.LoudnessEnhancer
 import android.view.KeyEvent
 import androidx.annotation.OptIn
 import androidx.core.content.IntentCompat
@@ -29,6 +30,9 @@ import com.ssdaudio.android.MainActivity
 class PlaybackService : MediaSessionService() {
 
     private var mediaSession: MediaSession? = null
+    private var exoPlayer: ExoPlayer? = null
+    private var loudnessEnhancer: LoudnessEnhancer? = null
+    private var normalizeEnabled: Boolean = false
 
     /** 현재 곡 1개짜리 플레이어에서도 다음/이전 곡 명령을 항상 노출하는 래퍼 */
     private class QueueSkipForwardingPlayer(player: Player) : ForwardingPlayer(player) {
@@ -110,6 +114,25 @@ class PlaybackService : MediaSessionService() {
             .setHandleAudioBecomingNoisy(true)
             .setWakeMode(C.WAKE_MODE_LOCAL)
             .build()
+        this.exoPlayer = exoPlayer
+
+        // 음량 평준화(ON/OFF)와 크로스페이드 볼륨 페이드를 ViewModel 과 연결한다.
+        normalizeEnabled = PlaybackFxBridge.normalizeEnabled
+        PlaybackFxBridge.onNormalizeChanged = { enabled ->
+            normalizeEnabled = enabled
+            attachLoudnessEnhancer()
+        }
+        PlaybackFxBridge.onVolumeChanged = { volume ->
+            runCatching { exoPlayer.volume = volume.coerceIn(0f, 1f) }
+        }
+        runCatching { exoPlayer.volume = PlaybackFxBridge.currentVolume.coerceIn(0f, 1f) }
+        exoPlayer.addListener(object : Player.Listener {
+            override fun onAudioSessionIdChanged(audioSessionId: Int) {
+                // 오디오 세션이 준비/변경되면 LoudnessEnhancer 를 다시 연결한다.
+                attachLoudnessEnhancer()
+            }
+        })
+        attachLoudnessEnhancer()
 
         val player = QueueSkipForwardingPlayer(exoPlayer)
 
@@ -141,12 +164,52 @@ class PlaybackService : MediaSessionService() {
         }
     }
 
+    /**
+     * 음량 평준화: ExoPlayer 의 audioSessionId 에 LoudnessEnhancer 를 붙여
+     * 트랙별 음압이 낮은 곡을 보정한다. 지원하지 않는 기기·에뮬레이터에서는
+     * 예외를 모두 무시하고 기본 재생으로 안전하게 폴백한다.
+     */
+    private fun attachLoudnessEnhancer() {
+        releaseLoudnessEnhancer()
+        if (!normalizeEnabled) return
+        val player = exoPlayer ?: return
+        val sessionId = runCatching { player.audioSessionId }.getOrDefault(0)
+        if (sessionId == 0) return
+        try {
+            val enhancer = LoudnessEnhancer(sessionId)
+            enhancer.setTargetGain(NORMALIZE_TARGET_GAIN_MB)
+            enhancer.enabled = true
+            loudnessEnhancer = enhancer
+        } catch (t: Throwable) {
+            loudnessEnhancer = null
+        }
+    }
+
+    private fun releaseLoudnessEnhancer() {
+        loudnessEnhancer?.let { enhancer ->
+            runCatching {
+                enhancer.enabled = false
+                enhancer.release()
+            }
+        }
+        loudnessEnhancer = null
+    }
+
     override fun onDestroy() {
+        PlaybackFxBridge.onNormalizeChanged = null
+        PlaybackFxBridge.onVolumeChanged = null
+        releaseLoudnessEnhancer()
+        exoPlayer = null
         mediaSession?.run {
             player.release()
             release()
         }
         mediaSession = null
         super.onDestroy()
+    }
+
+    companion object {
+        /** LoudnessEnhancer 목표 게인 (mB). 약 +2.5dB 로 조용한 트랙을 보정한다. */
+        private const val NORMALIZE_TARGET_GAIN_MB = 250
     }
 }

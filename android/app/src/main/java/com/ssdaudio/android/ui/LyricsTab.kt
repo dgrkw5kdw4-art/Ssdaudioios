@@ -169,7 +169,7 @@ fun LyricsTab(vm: PlayerViewModel) {
                         text = line.text,
                         fontSize = if (active) 20.sp else 17.sp,
                         fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
-                        color = if (active) Color.White else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f),
+                        color = if (active) ChampagneGold else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f),
                         modifier = Modifier
                             .fillMaxWidth()
                             .clickable {

@@ -1090,4 +1090,327 @@ final class SSDAudioiOSTests: XCTestCase {
         XCTAssertLessThan(nextElapsed, 2.0, "playNext x\(steps) too slow: \(nextElapsed)s")
         XCTAssertLessThan(playAllElapsed, 0.2, "playAll too slow: \(playAllElapsed)s")
     }
+
+    // MARK: - SSD 보관함 공통 JSON (SSDAudio_library.json)
+
+    func testLibrarySyncJSONFormatAndMerge() throws {
+        let file = SSDLibraryFile(
+            version: 1,
+            updatedAt: 1_790_000_000.5,
+            favorites: ["A/a.mp3", "B/b.flac"],
+            playlists: [
+                Playlist(id: "pl-1", name: "드라이브", trackIds: ["A/a.mp3", "B/b.flac"]),
+                Playlist(id: "pl-2", name: "작업", trackIds: [])
+            ]
+        )
+        let data = try XCTUnwrap(LibrarySync.encode(file))
+        let root = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+
+        // Android kotlinx.serialization 과 100% 호환되는 키 이름/타입
+        XCTAssertEqual(root["version"] as? Int, 1)
+        XCTAssertEqual(root["updatedAt"] as? Double ?? -1, 1_790_000_000.5, accuracy: 0.0001)
+        let favorites = try XCTUnwrap(root["favorites"] as? [String])
+        XCTAssertEqual(favorites, ["A/a.mp3", "B/b.flac"])
+        let playlists = try XCTUnwrap(root["playlists"] as? [[String: Any]])
+        XCTAssertEqual(playlists.count, 2)
+        XCTAssertEqual(playlists[0]["id"] as? String, "pl-1")
+        XCTAssertEqual(playlists[0]["name"] as? String, "드라이브")
+        XCTAssertEqual(playlists[0]["trackIds"] as? [String], ["A/a.mp3", "B/b.flac"])
+        XCTAssertEqual(playlists[1]["trackIds"] as? [String], [])
+
+        // 라운드트립
+        let decoded = try XCTUnwrap(LibrarySync.decode(data))
+        XCTAssertEqual(decoded, file)
+
+        // Android(kotlinx.serialization) 이 쓴 것과 같은 JSON (키 순서만 다름)
+        let androidJSON = """
+        {"version":1,"updatedAt":1790000123.25,"favorites":["Pop/BTS - Dynamite.mp3","Jazz/a.flac"],"playlists":[{"id":"android-pl-1","name":"출근길","trackIds":["Pop/BTS - Dynamite.mp3"]}]}
+        """
+        let fromAndroid = try XCTUnwrap(LibrarySync.decode(androidJSON))
+        XCTAssertEqual(fromAndroid.version, 1)
+        XCTAssertEqual(fromAndroid.updatedAt, 1_790_000_123.25, accuracy: 0.0001)
+        XCTAssertEqual(fromAndroid.favorites, ["Pop/BTS - Dynamite.mp3", "Jazz/a.flac"])
+        XCTAssertEqual(fromAndroid.playlists.first?.id, "android-pl-1")
+        XCTAssertEqual(fromAndroid.playlists.first?.trackIds, ["Pop/BTS - Dynamite.mp3"])
+
+        // 필드가 빠진 최소 JSON도 기본값으로 디코딩된다.
+        let minimal = try XCTUnwrap(LibrarySync.decode("{}"))
+        XCTAssertEqual(minimal.version, 1)
+        XCTAssertEqual(minimal.updatedAt, 0, accuracy: 0)
+        XCTAssertTrue(minimal.favorites.isEmpty)
+        XCTAssertTrue(minimal.playlists.isEmpty)
+        XCTAssertNil(LibrarySync.decode("not json"))
+        XCTAssertNil(LibrarySync.decode("   "))
+
+        // 합집합 병합
+        let local = SSDLibraryFile(
+            version: 1,
+            updatedAt: 100,
+            favorites: ["A.mp3", "B.mp3"],
+            playlists: [
+                Playlist(id: "p1", name: "드라이브", trackIds: ["A.mp3", "B.mp3"]),
+                Playlist(id: "p2", name: "작업", trackIds: ["C.mp3"])
+            ]
+        )
+        let remote = SSDLibraryFile(
+            version: 1,
+            updatedAt: 200,
+            favorites: ["B.mp3", "D.mp3"],
+            playlists: [
+                Playlist(id: "p1", name: "출근길", trackIds: ["C.mp3", "A.mp3"]),
+                Playlist(id: "p3", name: "밤", trackIds: ["D.mp3"])
+            ]
+        )
+        let merged = LibrarySync.merge(local: local, remote: remote, now: 300)
+        XCTAssertEqual(merged.version, 1)
+        XCTAssertEqual(merged.updatedAt, 300, accuracy: 0)
+        XCTAssertEqual(merged.favorites, ["A.mp3", "B.mp3", "D.mp3"])
+        XCTAssertEqual(merged.playlists.map { $0.id }, ["p1", "p2", "p3"])
+        let p1 = merged.playlists.first { $0.id == "p1" }
+        XCTAssertEqual(p1?.name, "드라이브")
+        XCTAssertEqual(p1?.trackIds, ["A.mp3", "B.mp3", "C.mp3"])
+        XCTAssertEqual(merged.playlists.first { $0.id == "p3" }?.trackIds, ["D.mp3"])
+
+        // 자동 불러오기 판단
+        let older = SSDLibraryFile(version: 1, updatedAt: 50, favorites: ["B.mp3"], playlists: [])
+        let newer = SSDLibraryFile(version: 1, updatedAt: 150, favorites: ["B.mp3"], playlists: [])
+        let same = SSDLibraryFile(version: 1, updatedAt: 100, favorites: ["B.mp3"], playlists: [])
+        XCTAssertFalse(LibrarySync.shouldLoadRemote(local: local, remote: older, localIsEmpty: false))
+        XCTAssertFalse(LibrarySync.shouldLoadRemote(local: local, remote: same, localIsEmpty: false))
+        XCTAssertTrue(LibrarySync.shouldLoadRemote(local: local, remote: newer, localIsEmpty: false))
+        XCTAssertTrue(LibrarySync.shouldLoadRemote(local: local, remote: older, localIsEmpty: true))
+        XCTAssertTrue(LibrarySync.shouldLoadRemote(local: SSDLibraryFile(), remote: older, localIsEmpty: true))
+        XCTAssertTrue(LibrarySync.isEmpty(SSDLibraryFile()))
+        XCTAssertFalse(LibrarySync.isEmpty(local))
+
+        // 실제 파일 읽기/쓰기 (SSD 루트의 SSDAudio_library.json, 숨김 파일 아님)
+        let syncDir = try makeTempDirectory(prefix: "LibrarySync")
+        defer { try? FileManager.default.removeItem(at: syncDir) }
+        XCTAssertNil(LibrarySync.read(from: syncDir))
+        XCTAssertTrue(LibrarySync.write(merged, to: syncDir))
+        let fileURL = syncDir.appendingPathComponent("SSDAudio_library.json")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fileURL.path))
+        XCTAssertFalse(fileURL.lastPathComponent.hasPrefix("."))
+        let readBack = try XCTUnwrap(LibrarySync.read(from: syncDir))
+        XCTAssertEqual(readBack, merged)
+    }
+
+    // MARK: - 라이브러리 정리 도우미 (중복 곡 · 통계 · 10만 곡 성능)
+
+    func testLibraryAnalyzerDuplicatesStatsAnd100kPerformance() {
+        XCTAssertEqual(LibraryAnalyzer.normalizeTitle("01. Love Me - Remaster"), "01lovemeremaster")
+        XCTAssertEqual(LibraryAnalyzer.normalizeTitle("  봄 날! "), "봄날")
+        XCTAssertEqual(LibraryAnalyzer.normalizeTitle("TRACK__2"), "track2")
+        XCTAssertEqual(LibraryAnalyzer.normalizeTitle(" ... "), "")
+
+        let rootPath = "/tmp/SSDAudioAnalyzerSSD"
+        func track(_ rel: String, folder: String, artist: String? = nil, lrc: Bool = false, title: String? = nil) -> TrackItem {
+            let fileName = (rel as NSString).lastPathComponent
+            let base = title ?? (fileName as NSString).deletingPathExtension
+            return TrackItem(
+                id: rel,
+                fileURL: URL(fileURLWithPath: rootPath + "/" + rel),
+                name: fileName,
+                title: base,
+                folderPath: folder,
+                ext: (fileName as NSString).pathExtension.uppercased(),
+                lrcURL: lrc ? URL(fileURLWithPath: rootPath + "/" + rel + ".lrc") : nil,
+                lrcLines: [],
+                artist: artist
+            )
+        }
+
+        let tracks = [
+            track("A/Love Me.mp3", folder: "A", artist: "IU", lrc: true),
+            track("B/LOVE ME.flac", folder: "B", artist: nil, lrc: false),
+            track("C/love me (Remaster).wav", folder: "C", artist: "IU", lrc: true),
+            track("A/Unique1.mp3", folder: "A", artist: "BTS", lrc: true),
+            track("A/Unique2.flac", folder: "A", artist: "BTS", lrc: false),
+            track("D/봄날.mp3", folder: "D", artist: "BTS", lrc: true),
+            track("E/봄 날!.m4a", folder: "E", artist: "BTS", lrc: true),
+            track("A/Unique3.mp3", folder: "A", artist: "BTS", lrc: true)
+        ]
+        let analysis = LibraryAnalyzer.analyze(tracks: tracks, skippedCount: 2)
+        XCTAssertEqual(analysis.totalTracks, 8)
+        XCTAssertEqual(analysis.totalDuplicateGroups, 2)
+        XCTAssertEqual(analysis.totalDuplicateTracks, 4)
+        XCTAssertEqual(analysis.duplicateGroups.count, 2)
+        let love = analysis.duplicateGroups.first { $0.normalizedTitle == "loveme" }
+        XCTAssertEqual(love?.count, 2)
+        XCTAssertEqual(love?.tracks.map { $0.folderPath }, ["A", "B"])
+        XCTAssertEqual(love?.tracks.map { $0.ext }, ["MP3", "FLAC"])
+        let spring = analysis.duplicateGroups.first { $0.normalizedTitle == "봄날" }
+        XCTAssertEqual(spring?.tracks.map { $0.id }, ["D/봄날.mp3", "E/봄 날!.m4a"])
+        XCTAssertEqual(analysis.noLyricsCount, 2)
+        XCTAssertEqual(analysis.noArtistCount, 1)
+        XCTAssertEqual(analysis.skippedCount, 2)
+
+        // 상위 100그룹 제한 + 전체 건수 표기
+        var many: [TrackItem] = []
+        for i in 0..<150 {
+            many.append(track("G\(i)/dup\(i).mp3", folder: "G\(i)"))
+            many.append(track("H\(i)/DUP \(i).flac", folder: "H\(i)"))
+        }
+        let limited = LibraryAnalyzer.analyze(tracks: many)
+        XCTAssertEqual(limited.totalDuplicateGroups, 150)
+        XCTAssertEqual(limited.totalDuplicateTracks, 300)
+        XCTAssertEqual(limited.duplicateGroups.count, 100)
+        XCTAssertEqual(LibraryAnalyzer.analyze(tracks: many, maxGroups: 10).duplicateGroups.count, 10)
+
+        // 10만 곡 O(N) 성능
+        let total = 100_000
+        var big: [TrackItem] = []
+        big.reserveCapacity(total)
+        for i in 0..<total {
+            let folder = "장르\(i % 10)/아티스트\(i % 100)"
+            let title = i < 98_000 ? "Song \(i % 4900)" : "Unique \(i)"
+            let rel = folder + "/" + title + ".mp3"
+            big.append(TrackItem(
+                id: rel,
+                fileURL: URL(fileURLWithPath: rootPath + "/" + rel),
+                name: title + ".mp3",
+                title: title,
+                folderPath: folder,
+                ext: "MP3",
+                lrcURL: (i % 5 == 0) ? URL(fileURLWithPath: rootPath + "/" + folder + "/" + title + ".lrc") : nil,
+                lrcLines: [],
+                artist: (i % 3 == 0) ? nil : "Artist \(i % 100)"
+            ))
+        }
+        let start = CFAbsoluteTimeGetCurrent()
+        let bigResult = LibraryAnalyzer.analyze(tracks: big, skippedCount: 7)
+        let elapsed = CFAbsoluteTimeGetCurrent() - start
+        XCTAssertEqual(bigResult.totalTracks, total)
+        XCTAssertEqual(bigResult.totalDuplicateGroups, 4_900)
+        XCTAssertEqual(bigResult.totalDuplicateTracks, 98_000)
+        XCTAssertEqual(bigResult.duplicateGroups.count, 100)
+        XCTAssertEqual(bigResult.duplicateGroups.first?.count, 20)
+        XCTAssertEqual(bigResult.noLyricsCount, 80_000)
+        XCTAssertEqual(bigResult.noArtistCount, 33_334)
+        XCTAssertEqual(bigResult.skippedCount, 7)
+        print("[100k-analyzer-ios] elapsed=\(elapsed)s groups=\(bigResult.totalDuplicateGroups)")
+        XCTAssertLessThan(elapsed, 1.5, "LibraryAnalyzer too slow: \(elapsed)s")
+    }
+
+    // MARK: - 스마트 믹스 조건 필터 · 크로스페이드 엔벨로프
+
+    func testSmartMixFiltersAndCrossfadeEnvelope() {
+        let rootPath = "/tmp/SSDAudioSmartMixSSD"
+        func track(_ rel: String, artist: String? = nil, lrc: Bool = false) -> TrackItem {
+            let fileName = (rel as NSString).lastPathComponent
+            return TrackItem(
+                id: rel,
+                fileURL: URL(fileURLWithPath: rootPath + "/" + rel),
+                name: fileName,
+                title: (fileName as NSString).deletingPathExtension,
+                folderPath: "A",
+                ext: (fileName as NSString).pathExtension.uppercased(),
+                lrcURL: lrc ? URL(fileURLWithPath: rootPath + "/" + rel + ".lrc") : nil,
+                lrcLines: [],
+                artist: artist
+            )
+        }
+        let tracks = [
+            track("A/1.flac", artist: "IU", lrc: true),
+            track("A/2.wav", artist: nil, lrc: false),
+            track("A/3.mp3", artist: "BTS", lrc: true),
+            track("A/4.m4a", artist: "  ", lrc: false),
+            track("A/5.FLAC", artist: "IU", lrc: false),
+            track("A/6.Mp3", artist: "IU", lrc: true)
+        ]
+        XCTAssertEqual(SmartMix.filter(tracks, .all).map { $0.id }, tracks.map { $0.id })
+        XCTAssertEqual(SmartMix.filter(tracks, .lossless).map { $0.id }, ["A/1.flac", "A/2.wav", "A/5.FLAC"])
+        XCTAssertEqual(SmartMix.filter(tracks, .hasLyrics).map { $0.id }, ["A/1.flac", "A/3.mp3", "A/6.Mp3"])
+        XCTAssertEqual(SmartMix.filter(tracks, .hasArtist).map { $0.id }, ["A/1.flac", "A/3.mp3", "A/5.FLAC", "A/6.Mp3"])
+        XCTAssertEqual(SmartMix.filter(tracks, .mp3).map { $0.id }, ["A/3.mp3", "A/6.Mp3"])
+        XCTAssertEqual(SmartMix.filter(tracks, .flac).map { $0.id }, ["A/1.flac", "A/5.FLAC"])
+        XCTAssertEqual(SmartMix.filter(tracks, .m4a).map { $0.id }, ["A/4.m4a"])
+        for f in SmartMixFilter.allCases {
+            XCTAssertEqual(SmartMix.filter(tracks, f).count, SmartMix.count(tracks, f))
+        }
+
+        // 10만 곡 필터 성능
+        let exts = ["FLAC", "WAV", "MP3", "M4A", "AAC"]
+        var big: [TrackItem] = []
+        big.reserveCapacity(100_000)
+        for i in 0..<100_000 {
+            let ext = exts[i % exts.count]
+            let rel = "F\(i % 50)/T\(i).\(ext.lowercased())"
+            big.append(TrackItem(
+                id: rel,
+                fileURL: URL(fileURLWithPath: rootPath + "/" + rel),
+                name: "T\(i).\(ext.lowercased())",
+                title: "T\(i)",
+                folderPath: "F\(i % 50)",
+                ext: ext,
+                lrcURL: (i % 4 == 0) ? URL(fileURLWithPath: rootPath + "/" + rel + ".lrc") : nil,
+                lrcLines: [],
+                artist: (i % 2 == 0) ? "Artist \(i % 10)" : nil
+            ))
+        }
+        let start = CFAbsoluteTimeGetCurrent()
+        let lossless = SmartMix.filter(big, .lossless)
+        let lyrics = SmartMix.filter(big, .hasLyrics)
+        let flac = SmartMix.filter(big, .flac)
+        let elapsed = CFAbsoluteTimeGetCurrent() - start
+        XCTAssertEqual(lossless.count, 40_000)
+        XCTAssertEqual(lyrics.count, 25_000)
+        XCTAssertEqual(flac.count, 20_000)
+        XCTAssertLessThan(elapsed, 1.0, "SmartMix too slow: \(elapsed)s")
+
+        // 크로스페이드 엔벨로프
+        XCTAssertEqual(Crossfade.validSeconds, [0, 2, 4, 6])
+        XCTAssertEqual(Crossfade.normalizeSeconds(4), 4)
+        XCTAssertEqual(Crossfade.normalizeSeconds(3), 0)
+        XCTAssertEqual(Crossfade.normalizeSeconds(-2), 0)
+        XCTAssertEqual(Crossfade.fadeOut(remaining: 2, duration: 2), 1, accuracy: 0.0001)
+        XCTAssertEqual(Crossfade.fadeOut(remaining: 1, duration: 2), 0.5, accuracy: 0.0001)
+        XCTAssertEqual(Crossfade.fadeOut(remaining: 0, duration: 2), 0, accuracy: 0.0001)
+        XCTAssertEqual(Crossfade.fadeOut(remaining: 5, duration: 2), 1, accuracy: 0.0001)
+        XCTAssertEqual(Crossfade.fadeOut(remaining: 0.1, duration: 0), 1, accuracy: 0.0001)
+        XCTAssertEqual(Crossfade.fadeIn(elapsed: 0, duration: 2), 0, accuracy: 0.0001)
+        XCTAssertEqual(Crossfade.fadeIn(elapsed: 1, duration: 2), 0.5, accuracy: 0.0001)
+        XCTAssertEqual(Crossfade.fadeIn(elapsed: 2, duration: 2), 1, accuracy: 0.0001)
+        XCTAssertEqual(Crossfade.fadeIn(elapsed: 10, duration: 2), 1, accuracy: 0.0001)
+        XCTAssertEqual(Crossfade.effectiveVolume(base: 0.9, fadeIn: 1, fadeOut: 0.5), 0.45, accuracy: 0.0001)
+        XCTAssertEqual(Crossfade.effectiveVolume(base: 1.0, fadeIn: 0.2, fadeOut: 0.5), 0.2, accuracy: 0.0001)
+        XCTAssertEqual(Crossfade.effectiveVolume(base: 0.9), 0.9, accuracy: 0.0001)
+    }
+
+    // MARK: - 재생 설정 저장 (음량 평준화 · 크로스페이드)
+
+    @MainActor
+    func testPlaybackSettingsPersistInUserDefaults() async {
+        let defaults = UserDefaults.standard
+        let origNormalize = defaults.object(forKey: AudioPlayerStore.normalizeVolumeKey)
+        let origCrossfade = defaults.object(forKey: AudioPlayerStore.crossfadeSecondsKey)
+        defer {
+            if let origNormalize { defaults.set(origNormalize, forKey: AudioPlayerStore.normalizeVolumeKey) }
+            else { defaults.removeObject(forKey: AudioPlayerStore.normalizeVolumeKey) }
+            if let origCrossfade { defaults.set(origCrossfade, forKey: AudioPlayerStore.crossfadeSecondsKey) }
+            else { defaults.removeObject(forKey: AudioPlayerStore.crossfadeSecondsKey) }
+        }
+
+        let store = AudioPlayerStore()
+        store.setNormalizeVolume(true)
+        store.setCrossfadeSeconds(4)
+        XCTAssertTrue(store.normalizeVolume)
+        XCTAssertEqual(store.crossfadeSeconds, 4)
+        XCTAssertEqual(store.baseVolume, 0.90, accuracy: 0.0001)
+
+        let reloaded = AudioPlayerStore()
+        XCTAssertTrue(reloaded.normalizeVolume)
+        XCTAssertEqual(reloaded.crossfadeSeconds, 4)
+        XCTAssertEqual(reloaded.baseVolume, 0.90, accuracy: 0.0001)
+
+        // 허용되지 않은 값(3초)은 끔(0)으로 저장, 끄면 기본 볼륨 1.0
+        store.setCrossfadeSeconds(3)
+        XCTAssertEqual(store.crossfadeSeconds, 0)
+        store.setNormalizeVolume(false)
+        XCTAssertEqual(store.baseVolume, 1.0, accuracy: 0.0001)
+        let reloadedOff = AudioPlayerStore()
+        XCTAssertFalse(reloadedOff.normalizeVolume)
+        XCTAssertEqual(reloadedOff.crossfadeSeconds, 0)
+        XCTAssertEqual(reloadedOff.baseVolume, 1.0, accuracy: 0.0001)
+    }
 }

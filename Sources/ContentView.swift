@@ -1,6 +1,27 @@
 import SwiftUI
 import UIKit
 
+// MARK: - Hi-Fi 오디오 기기 스타일 팔레트 (메탈릭 다크 · 샴페인 골드)
+
+enum HifiTheme {
+    static let background = Color(red: 0x12 / 255, green: 0x12 / 255, blue: 0x14 / 255)  // 딥 매트 차콜 #121214
+    static let gunmetal = Color(red: 0x1A / 255, green: 0x1B / 255, blue: 0x1E / 255)    // 건메탈 #1A1B1E
+    static let brushed = Color(red: 0x22 / 255, green: 0x23 / 255, blue: 0x28 / 255)     // 브러시드 다크 그레이 #222328
+    static let border = Color(red: 0x33 / 255, green: 0x35 / 255, blue: 0x3C / 255)      // 메탈릭 보더 #33353C
+    static let gold = Color(red: 0xD4 / 255, green: 0xAF / 255, blue: 0x37 / 255)        // 샴페인 골드 #D4AF37
+    static let champagne = Color(red: 0xC9 / 255, green: 0xA9 / 255, blue: 0x6E / 255)   // 샴페인 소프트 #C9A96E
+    static let ivory = Color(red: 0xF2 / 255, green: 0xEF / 255, blue: 0xE9 / 255)       // 실버/아이보리 #F2EFE9
+    static let muted = Color(red: 0x9A / 255, green: 0x9C / 255, blue: 0xA2 / 255)       // 보조 텍스트 #9A9CA2
+    static let silver = Color(red: 0xB8 / 255, green: 0xBA / 255, blue: 0xC0 / 255)      // 실버 포인트
+    static let roseGold = Color(red: 0xD9 / 255, green: 0xA0 / 255, blue: 0x7A / 255)    // 웜 로즈골드
+    static let goldDim = Color(red: 0x3A / 255, green: 0x32 / 255, blue: 0x22 / 255)     // 골드 뱃지 배경
+    static let goldGradient = LinearGradient(
+        colors: [gold, border, champagne, border, gold],
+        startPoint: .topLeading,
+        endPoint: .bottomTrailing
+    )
+}
+
 struct ContentView: View {
     @EnvironmentObject private var store: AudioPlayerStore
     @State private var showFolderPicker = false
@@ -8,18 +29,20 @@ struct ContentView: View {
     @State private var newPlaylistName = ""
     @State private var playlistTargetTrack: TrackItem?
     @State private var showSkippedFiles = false
+    @State private var showDriveMode = false
     @State private var dismissedNoticeCount = 0
 
     var body: some View {
         VStack(spacing: 0) {
-            // 상단 SSD 상태 및 재연결 바
+            // 상단 SSD 상태 및 재연결 바 (매트 블랙 + 건메탈 + 샴페인 골드)
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("SSD Audio")
                         .font(.headline)
+                        .foregroundColor(HifiTheme.gold)
                     Text(store.statusMessage)
                         .font(.caption2)
-                        .foregroundColor(.secondary)
+                        .foregroundColor(HifiTheme.muted)
                         .lineLimit(1)
                 }
                 Spacer()
@@ -38,6 +61,7 @@ struct ContentView: View {
                 if store.isScanning {
                     ProgressView()
                         .controlSize(.small)
+                        .tint(HifiTheme.gold)
                 }
                 Button {
                     store.reconnectSSD()
@@ -46,8 +70,21 @@ struct ContentView: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
+                .tint(HifiTheme.champagne)
                 .disabled(store.isScanning)
                 .accessibilityLabel("재연결")
+
+                // 운전 중 큰 버튼 전용 화면
+                Button {
+                    showDriveMode = true
+                } label: {
+                    Text("🚗")
+                        .font(.subheadline)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .tint(HifiTheme.champagne)
+                .accessibilityLabel("드라이브 모드")
 
                 // 곡을 추가·삭제했을 때만 직접 누르는 수동 재스캔 (평소 연결은 캐시만 사용)
                 Button {
@@ -58,6 +95,7 @@ struct ContentView: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
+                .tint(HifiTheme.champagne)
                 .disabled(store.connectedRootName == nil || store.isScanning)
                 .accessibilityLabel("SSD 다시 스캔")
 
@@ -65,11 +103,16 @@ struct ContentView: View {
                     showFolderPicker = true
                 }
                 .buttonStyle(.borderedProminent)
+                .tint(HifiTheme.gold)
+                .foregroundColor(HifiTheme.background)
                 .controlSize(.small)
             }
             .padding(.horizontal)
             .padding(.vertical, 8)
-            .background(Color(.secondarySystemBackground).opacity(0.6))
+            .background(HifiTheme.brushed)
+            .overlay(alignment: .bottom) {
+                Rectangle().fill(HifiTheme.border).frame(height: 1)
+            }
 
             // 불량 파일 공지 배너: 스캔·재생 중 불량 파일이 발견되면 눈에 띄게 안내한다.
             if !store.skippedFiles.isEmpty && dismissedNoticeCount != store.skippedFiles.count {
@@ -117,6 +160,8 @@ struct ContentView: View {
             // 하단 미니 플레이어
             MiniPlayerBar()
         }
+        .background(HifiTheme.background.ignoresSafeArea())
+        .tint(HifiTheme.gold)
         .sheet(isPresented: $showFolderPicker) {
             FolderPicker { url in
                 store.selectNewSSDFolder(url)
@@ -127,6 +172,9 @@ struct ContentView: View {
         }
         .sheet(isPresented: $showSkippedFiles) {
             SkippedFilesSheet()
+        }
+        .fullScreenCover(isPresented: $showDriveMode) {
+            DriveModeView()
         }
         .alert("새 플레이리스트", isPresented: $showNewPlaylistAlert) {
             TextField("이름 입력", text: $newPlaylistName)
@@ -149,6 +197,10 @@ struct FolderBrowserView: View {
     @State private var searchFolderResults: [FolderNode] = []
     @State private var searchTruncated = false
     @State private var searchTask: Task<Void, Never>?
+    @State private var smartFilter: SmartMixFilter = .lossless
+    @State private var smartFilteredTracks: [TrackItem] = []
+    @State private var smartCounts: [SmartMixFilter: Int] = [:]
+    @State private var smartFilterTask: Task<Void, Never>?
 
     private let searchLimit = 200
     private let artistSearchLimit = 50
@@ -160,7 +212,7 @@ struct FolderBrowserView: View {
                 if store.tracks.isEmpty {
                     Text("오른쪽 위 '폴더 연결' 버튼으로 최초 1회 SSD 음악 폴더를 선택하세요.\n다음 실행부터는 자동으로 연결됩니다.")
                         .font(.footnote)
-                        .foregroundColor(.secondary)
+                        .foregroundColor(HifiTheme.muted)
                         .padding(.vertical, 24)
                 } else if isSearching {
                     searchSection
@@ -168,19 +220,48 @@ struct FolderBrowserView: View {
                     browseSections
                 }
             }
+            .scrollContentBackground(.hidden)
+            .background(HifiTheme.background)
             .searchable(text: $searchText, placement: .navigationBarDrawer(displayMode: .always), prompt: "가수·폴더·곡 제목 검색")
             .navigationTitle(store.connectedRootName ?? "폴더 탐색")
+            .onAppear {
+                scheduleSmartFilter()
+            }
             .onChange(of: searchText) { newValue in
                 scheduleSearch(newValue)
+            }
+            .onChange(of: smartFilter) { _ in
+                scheduleSmartFilter()
             }
             .onChange(of: store.tracks.count) { _ in
                 if isSearching {
                     scheduleSearch(searchText)
                 }
+                scheduleSmartFilter()
             }
             .onDisappear {
                 searchTask?.cancel()
+                smartFilterTask?.cancel()
             }
+        }
+    }
+
+    private func scheduleSmartFilter() {
+        smartFilterTask?.cancel()
+        let snapshot = store.tracks
+        let filter = smartFilter
+        smartFilterTask = Task { @MainActor in
+            let outcome = await Task.detached(priority: .userInitiated) { () -> ([TrackItem], [SmartMixFilter: Int]) in
+                let filtered = SmartMix.filter(snapshot, filter)
+                var counts: [SmartMixFilter: Int] = [:]
+                for f in SmartMixFilter.allCases {
+                    counts[f] = SmartMix.count(snapshot, f)
+                }
+                return (filtered, counts)
+            }.value
+            guard !Task.isCancelled else { return }
+            smartFilteredTracks = outcome.0
+            smartCounts = outcome.1
         }
     }
 
@@ -197,7 +278,7 @@ struct FolderBrowserView: View {
                 Text("대분류 \(store.folderTree.count)개")
             }
             .font(.caption)
-            .foregroundColor(.secondary)
+            .foregroundColor(HifiTheme.muted)
 
             if !store.tracks.isEmpty {
                 PlayShuffleButtons(
@@ -208,17 +289,51 @@ struct FolderBrowserView: View {
             }
         }
 
+        Section("스마트 믹스") {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(SmartMixFilter.allCases) { f in
+                        let selected = smartFilter == f
+                        let count = smartCounts[f]
+                        Button {
+                            smartFilter = f
+                        } label: {
+                            Text(count != nil ? "\(f.label) \(count!)" : f.label)
+                                .font(.caption.weight(selected ? .bold : .regular))
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                                .background(selected ? HifiTheme.goldDim : HifiTheme.brushed)
+                                .foregroundColor(selected ? HifiTheme.gold : HifiTheme.muted)
+                                .overlay(
+                                    Capsule().stroke(selected ? HifiTheme.gold : HifiTheme.border, lineWidth: 1)
+                                )
+                                .clipShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.vertical, 2)
+            }
+            HStack {
+                Text("\(smartFilteredTracks.count)곡 선택됨")
+                    .font(.caption2)
+                    .foregroundColor(HifiTheme.muted)
+                Spacer()
+            }
+            PlayShuffleButtons(tracks: smartFilteredTracks)
+        }
+
         Section("둘러보기") {
             NavigationLink {
                 ArtistListView(onAddPlaylist: onAddPlaylist)
             } label: {
                 HStack(spacing: 8) {
-                    Image(systemName: "music.mic").foregroundColor(.purple)
+                    Image(systemName: "music.mic").foregroundColor(HifiTheme.champagne)
                     Text("가수별로 보기")
                     Spacer()
                     Text("\(store.artistSummaries.count)명")
                         .font(.caption)
-                        .foregroundColor(.secondary)
+                        .foregroundColor(HifiTheme.muted)
                 }
             }
         }
@@ -227,7 +342,7 @@ struct FolderBrowserView: View {
             if store.folderTree.isEmpty {
                 Text("하위 폴더가 없습니다.")
                     .font(.caption)
-                    .foregroundColor(.secondary)
+                    .foregroundColor(HifiTheme.muted)
             } else {
                 ForEach(store.folderTree) { node in
                     FolderNodeRow(node: node, onAddPlaylist: onAddPlaylist)
@@ -256,13 +371,13 @@ struct FolderBrowserView: View {
                     } label: {
                         HStack(spacing: 8) {
                             Image(systemName: "person.fill")
-                                .foregroundColor(.purple)
+                                .foregroundColor(HifiTheme.champagne)
                             Text(artist.name)
                                 .lineLimit(1)
                             Spacer()
                             Text("\(artist.trackCount)곡")
                                 .font(.caption)
-                                .foregroundColor(.secondary)
+                                .foregroundColor(HifiTheme.muted)
                         }
                     }
                 }
@@ -281,7 +396,7 @@ struct FolderBrowserView: View {
             if searchResults.isEmpty {
                 Text("'\(searchText)' 곡 검색 결과가 없습니다.")
                     .font(.footnote)
-                    .foregroundColor(.secondary)
+                    .foregroundColor(HifiTheme.muted)
                     .padding(.vertical, 12)
             } else {
                 ForEach(searchResults) { track in
@@ -342,21 +457,21 @@ struct FolderNodeRow: View {
             FolderDetailView(node: node, onAddPlaylist: onAddPlaylist)
         } label: {
             HStack(spacing: 8) {
-                Image(systemName: "folder.fill").foregroundColor(.yellow)
+                Image(systemName: "folder.fill").foregroundColor(HifiTheme.gold)
                 VStack(alignment: .leading, spacing: 1) {
                     Text(node.name)
                         .lineLimit(1)
                     if !node.children.isEmpty {
                         Text("직속 \(node.directTrackCount)곡 · 하위 포함 \(node.trackCount)곡")
                             .font(.caption2)
-                            .foregroundColor(.secondary)
+                            .foregroundColor(HifiTheme.muted)
                             .lineLimit(1)
                     }
                 }
                 Spacer()
                 Text("\(node.trackCount)곡")
                     .font(.caption)
-                    .foregroundColor(.secondary)
+                    .foregroundColor(HifiTheme.muted)
             }
         }
     }
@@ -378,7 +493,7 @@ struct FolderDetailView: View {
                     Text("하위 포함 \(node.trackCount)곡")
                 }
                 .font(.caption)
-                .foregroundColor(.secondary)
+                .foregroundColor(HifiTheme.muted)
 
                 if !allTracks.isEmpty {
                     PlayShuffleButtons(tracks: allTracks)
@@ -397,7 +512,7 @@ struct FolderDetailView: View {
                 if directTracks.isEmpty {
                     Text("이 폴더에 직접 들어 있는 곡이 없습니다.")
                         .font(.footnote)
-                        .foregroundColor(.secondary)
+                        .foregroundColor(HifiTheme.muted)
                         .padding(.vertical, 8)
                 } else {
                     ForEach(directTracks) { track in
@@ -437,21 +552,21 @@ struct TrackRowView: View {
                 HStack(spacing: 6) {
                     Text(track.title)
                         .font(.subheadline.weight(isCurrent ? .semibold : .regular))
-                        .foregroundColor(isCurrent ? .indigo : .primary)
+                        .foregroundColor(isCurrent ? HifiTheme.gold : HifiTheme.ivory)
                         .lineLimit(1)
                     if track.lrcURL != nil {
                         Text("LRC")
                             .font(.system(size: 9, weight: .bold))
                             .padding(.horizontal, 5)
                             .padding(.vertical, 2)
-                            .background(Color.green.opacity(0.2))
-                            .foregroundColor(.green)
+                            .background(HifiTheme.gold.opacity(0.18))
+                            .foregroundColor(HifiTheme.gold)
                             .cornerRadius(4)
                     }
                 }
                 Text(trackSubtitle)
                     .font(.caption2)
-                    .foregroundColor(.secondary)
+                    .foregroundColor(HifiTheme.muted)
                     .lineLimit(1)
             }
             Spacer()
@@ -459,7 +574,7 @@ struct TrackRowView: View {
                 store.toggleFavorite(track.id)
             } label: {
                 Image(systemName: isFav ? "heart.fill" : "heart")
-                    .foregroundColor(isFav ? .pink : .secondary)
+                    .foregroundColor(isFav ? HifiTheme.roseGold : HifiTheme.muted)
             }
             .buttonStyle(.borderless)
 
@@ -487,7 +602,7 @@ struct TrackRowView: View {
                 onAddPlaylist(track)
             } label: {
                 Image(systemName: "plus.circle")
-                    .foregroundColor(.secondary)
+                    .foregroundColor(HifiTheme.muted)
             }
             .buttonStyle(.borderless)
         }
@@ -514,7 +629,7 @@ struct LyricsView: View {
                                 .lineLimit(1)
                             Text(track.artist ?? track.folderPath)
                                 .font(.caption2)
-                                .foregroundColor(.secondary)
+                                .foregroundColor(HifiTheme.muted)
                                 .lineLimit(1)
                         }
                         Spacer()
@@ -528,7 +643,7 @@ struct LyricsView: View {
                         let offset = store.lrcOffsets[track.id] ?? 0
                         Text(String(format: "싱크 %+.1fs", offset))
                             .font(.caption.monospacedDigit())
-                            .foregroundColor(.secondary)
+                            .foregroundColor(HifiTheme.muted)
                         Button("+0.5s") { store.nudgeLrcOffset(delta: 0.5) }
                             .buttonStyle(.bordered).controlSize(.small)
                     }
@@ -538,7 +653,7 @@ struct LyricsView: View {
                         Spacer()
                         Text("이 곡과 매칭되는 .lrc 가사 파일이 없습니다.")
                             .font(.footnote)
-                            .foregroundColor(.secondary)
+                            .foregroundColor(HifiTheme.muted)
                         Spacer()
                     } else {
                         ScrollViewReader { proxy in
@@ -548,7 +663,7 @@ struct LyricsView: View {
                                         let active = idx == store.activeLyricIndex
                                         Text(line.text)
                                             .font(.system(size: active ? 20 : 17, weight: active ? .bold : .medium))
-                                            .foregroundColor(active ? .white : .secondary.opacity(0.65))
+                                            .foregroundColor(active ? HifiTheme.gold : HifiTheme.muted.opacity(0.65))
                                             .id(idx)
                                             .onTapGesture {
                                                 let off = store.lrcOffsets[track.id] ?? 0
@@ -572,7 +687,7 @@ struct LyricsView: View {
                     Spacer()
                     Text("곡을 재생하면 싱크 가사가 표시됩니다.")
                         .font(.footnote)
-                        .foregroundColor(.secondary)
+                        .foregroundColor(HifiTheme.muted)
                     Spacer()
                 }
             }
@@ -587,13 +702,99 @@ struct LibraryView: View {
     var onCreatePlaylist: () -> Void
     var onAddPlaylist: (TrackItem) -> Void
 
+    @State private var showCleanup = false
+
+    private static let syncFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "ko_KR")
+        f.dateFormat = "M월 d일 HH:mm"
+        return f
+    }()
+
     var body: some View {
         NavigationStack {
             List {
+                Section("SSD 동기화") {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("SSDAudio_library.json")
+                                .font(.caption.monospaced())
+                                .foregroundColor(HifiTheme.champagne)
+                            Spacer()
+                            Text("플레이리스트 · 즐겨찾기")
+                                .font(.caption2)
+                                .foregroundColor(HifiTheme.muted)
+                        }
+                        Text("플레이리스트 · 즐겨찾기를 SSD에 저장해 아이폰·안드로이드에서 함께 씁니다.")
+                            .font(.caption2)
+                            .foregroundColor(HifiTheme.muted)
+                        Text("최근 동기화: \(store.lastLibrarySyncAt.map { Self.syncFormatter.string(from: $0) } ?? "없음")")
+                            .font(.caption2)
+                            .foregroundColor(HifiTheme.champagne)
+                        if let notice = store.librarySyncNotice {
+                            Text(notice)
+                                .font(.caption2)
+                                .foregroundColor(HifiTheme.gold)
+                        }
+                        HStack(spacing: 10) {
+                            Button {
+                                store.saveLibraryToSSD()
+                            } label: {
+                                Label("SSD에 저장", systemImage: "square.and.arrow.down")
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(HifiTheme.gold)
+                            .foregroundColor(HifiTheme.background)
+                            .disabled(store.connectedRootName == nil)
+
+                            Button {
+                                store.loadLibraryFromSSD()
+                            } label: {
+                                Label("SSD에서 불러오기", systemImage: "square.and.arrow.up")
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.bordered)
+                            .tint(HifiTheme.champagne)
+                            .disabled(store.connectedRootName == nil)
+                        }
+                        .font(.footnote.weight(.semibold))
+                    }
+                    .padding(.vertical, 4)
+                }
+
+                Section("재생 설정") {
+                    PlaybackSettingsPanel()
+                        .padding(.vertical, 4)
+                }
+
+                Section {
+                    Button {
+                        showCleanup = true
+                    } label: {
+                        HStack(spacing: 10) {
+                            Text("🧹").font(.title3)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text("라이브러리 정리 도우미")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundColor(HifiTheme.ivory)
+                                Text("중복 의심 곡 · 가사/아티스트 없는 곡 · 불량 파일 통계")
+                                    .font(.caption2)
+                                    .foregroundColor(HifiTheme.muted)
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.caption)
+                                .foregroundColor(HifiTheme.gold)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                }
+
                 Section("즐겨찾기") {
                     let favTracks = store.favoriteTracks
                     if favTracks.isEmpty {
-                        Text("하트를 눌러 즐겨찾기에 추가하세요.").font(.caption).foregroundColor(.secondary)
+                        Text("하트를 눌러 즐겨찾기에 추가하세요.").font(.caption).foregroundColor(HifiTheme.muted)
                     } else {
                         PlayShuffleButtons(tracks: favTracks)
                         ForEach(favTracks) { track in
@@ -610,7 +811,7 @@ struct LibraryView: View {
                             HStack {
                                 Text(pl.name)
                                 Spacer()
-                                Text("\(pl.trackIds.count)곡").font(.caption).foregroundColor(.secondary)
+                                Text("\(pl.trackIds.count)곡").font(.caption).foregroundColor(HifiTheme.muted)
                             }
                         }
                     }
@@ -627,7 +828,65 @@ struct LibraryView: View {
                     }
                 }
             }
+            .scrollContentBackground(.hidden)
+            .background(HifiTheme.background)
             .navigationTitle("보관함")
+            .sheet(isPresented: $showCleanup) {
+                LibraryCleanupSheet()
+            }
+        }
+    }
+}
+
+/// 음량 평준화 토글 + 크로스페이드 칩 (보관함 · 풀스크린 플레이어 공용)
+struct PlaybackSettingsPanel: View {
+    @EnvironmentObject private var store: AudioPlayerStore
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Toggle(isOn: Binding(
+                get: { store.normalizeVolume },
+                set: { store.setNormalizeVolume($0) }
+            )) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("음량 평준화")
+                        .font(.subheadline)
+                        .foregroundColor(HifiTheme.ivory)
+                    Text("트랙별 음압 편차를 완화합니다")
+                        .font(.caption2)
+                        .foregroundColor(HifiTheme.muted)
+                }
+            }
+            .tint(HifiTheme.gold)
+
+            Text("크로스페이드")
+                .font(.caption)
+                .foregroundColor(HifiTheme.muted)
+            HStack(spacing: 8) {
+                ForEach(Crossfade.validSeconds, id: \.self) { sec in
+                    let selected = store.crossfadeSeconds == sec
+                    Button {
+                        store.setCrossfadeSeconds(sec)
+                    } label: {
+                        Text(sec == 0 ? "끔" : "\(sec)초")
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 7)
+                            .background(selected ? HifiTheme.goldDim : HifiTheme.brushed)
+                            .foregroundColor(selected ? HifiTheme.gold : HifiTheme.muted)
+                            .overlay(
+                                Capsule().stroke(selected ? HifiTheme.gold : HifiTheme.border, lineWidth: 1)
+                            )
+                            .clipShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            if store.crossfadeSeconds > 0 {
+                Text("곡 끝 \(store.crossfadeSeconds)초 전부터 부드럽게 페이드아웃 · 다음 곡은 페이드인")
+                    .font(.caption2)
+                    .foregroundColor(HifiTheme.muted)
+            }
         }
     }
 }
@@ -647,6 +906,8 @@ struct PlayShuffleButtons: View {
                     .frame(maxWidth: .infinity)
             }
             .buttonStyle(.borderedProminent)
+            .tint(HifiTheme.gold)
+            .foregroundColor(HifiTheme.background)
             .disabled(tracks.isEmpty)
 
             Button {
@@ -656,6 +917,7 @@ struct PlayShuffleButtons: View {
                     .frame(maxWidth: .infinity)
             }
             .buttonStyle(.bordered)
+            .tint(HifiTheme.champagne)
             .disabled(tracks.isEmpty)
         }
         .font(.footnote.weight(.semibold))
@@ -687,7 +949,7 @@ struct PlaylistDetailView: View {
                 if tracks.isEmpty {
                     Text("곡 오른쪽 + 버튼으로 이 플레이리스트에 곡을 담아 보세요.")
                         .font(.footnote)
-                        .foregroundColor(.secondary)
+                        .foregroundColor(HifiTheme.muted)
                 } else {
                     ForEach(tracks) { track in
                         playlistTrackRow(track: track, tracks: tracks)
@@ -734,7 +996,7 @@ struct PlaylistDetailView: View {
             // 편집 모드 없이 터치한 ≡ 핸들을 끌어 바로 순서를 바꿀 수 있다.
             Image(systemName: "line.3.horizontal")
                 .font(.system(size: 16, weight: .semibold))
-                .foregroundColor(.secondary)
+                .foregroundColor(HifiTheme.muted)
                 .frame(width: 32, height: 44)
                 .contentShape(Rectangle())
                 .draggable(track.id) {
@@ -746,7 +1008,7 @@ struct PlaylistDetailView: View {
                     }
                     .padding(.horizontal, 10)
                     .padding(.vertical, 8)
-                    .background(Color(.secondarySystemBackground))
+                    .background(HifiTheme.brushed)
                     .cornerRadius(8)
                 }
                 .accessibilityLabel("드래그해서 순서 변경")
@@ -761,7 +1023,7 @@ struct PlaylistDetailView: View {
                 canMoveDown: index < tracks.count - 1
             )
         }
-        .background(isDropTarget ? Color.indigo.opacity(0.15) : Color.clear)
+        .background(isDropTarget ? HifiTheme.gold.opacity(0.15) : Color.clear)
         .dropDestination(for: String.self) { items, _ in
             guard let draggedId = items.first,
                   let from = tracks.firstIndex(where: { $0.id == draggedId }),
@@ -817,7 +1079,7 @@ struct AddToPlaylistSheet: View {
                     if store.playlists.isEmpty {
                         Text("아직 플레이리스트가 없습니다. 위에서 새로 만들어 담아 보세요.")
                             .font(.caption)
-                            .foregroundColor(.secondary)
+                            .foregroundColor(HifiTheme.muted)
                     } else {
                         ForEach(store.playlists) { pl in
                             let exists = pl.trackIds.contains(track.id)
@@ -825,10 +1087,10 @@ struct AddToPlaylistSheet: View {
                                 store.toggleTrack(track.id, inPlaylist: pl.id)
                             } label: {
                                 HStack {
-                                    Text(pl.name).foregroundColor(.primary)
+                                    Text(pl.name).foregroundColor(HifiTheme.ivory)
                                     Spacer()
                                     Image(systemName: exists ? "checkmark.circle.fill" : "circle")
-                                        .foregroundColor(exists ? .indigo : .secondary)
+                                        .foregroundColor(exists ? HifiTheme.gold : HifiTheme.muted)
                                 }
                             }
                         }
@@ -875,7 +1137,7 @@ struct MiniPlayerBar: View {
                 ),
                 in: 0...1
             )
-            .tint(.indigo)
+            .tint(HifiTheme.gold)
 
             HStack {
                 // 앨범커버·제목 영역을 탭하면 풀스크린 플레이어가 열린다.
@@ -887,11 +1149,11 @@ struct MiniPlayerBar: View {
                         VStack(alignment: .leading, spacing: 1) {
                             Text(store.currentTrack?.title ?? "재생 중인 곡 없음")
                                 .font(.subheadline.weight(.medium))
-                                .foregroundColor(.primary)
+                                .foregroundColor(HifiTheme.ivory)
                                 .lineLimit(1)
                             Text(miniPlayerSubtitle)
                                 .font(.caption2)
-                                .foregroundColor(.secondary)
+                                .foregroundColor(HifiTheme.muted)
                                 .lineLimit(1)
                         }
                         Spacer(minLength: 0)
@@ -902,7 +1164,7 @@ struct MiniPlayerBar: View {
                 .accessibilityLabel("풀스크린 플레이어 열기")
                 Button { store.toggleShuffle() } label: {
                     Image(systemName: "shuffle")
-                        .foregroundColor(store.shuffle ? .indigo : .secondary)
+                        .foregroundColor(store.shuffle ? HifiTheme.gold : HifiTheme.muted)
                         .padding(6)
                 }
                 .accessibilityLabel(store.shuffle ? "셔플 끄기" : "셔플 켜기")
@@ -918,14 +1180,17 @@ struct MiniPlayerBar: View {
                 }
                 Button { store.cycleRepeat() } label: {
                     Image(systemName: store.repeatMode == .one ? "repeat.1" : "repeat")
-                        .foregroundColor(store.repeatMode == .off ? .secondary : .indigo)
+                        .foregroundColor(store.repeatMode == .off ? HifiTheme.muted : HifiTheme.gold)
                         .padding(6)
                 }
             }
         }
         .padding(.horizontal)
         .padding(.bottom, 8)
-        .background(Color(.secondarySystemBackground).opacity(0.95))
+        .background(HifiTheme.brushed)
+        .overlay(alignment: .top) {
+            Rectangle().fill(HifiTheme.border).frame(height: 1)
+        }
         .fullScreenCover(isPresented: $showFullPlayer) {
             FullPlayerView()
         }
@@ -938,12 +1203,13 @@ struct FullPlayerView: View {
     @EnvironmentObject private var store: AudioPlayerStore
     @Environment(\.dismiss) private var dismiss
     @State private var showLyrics = false
+    @State private var showDriveMode = false
     @State private var playlistTargetTrack: TrackItem?
 
     var body: some View {
         ZStack {
             LinearGradient(
-                colors: [Color(.systemBackground), Color.indigo.opacity(0.18)],
+                colors: [HifiTheme.background, HifiTheme.gunmetal, HifiTheme.gold.opacity(0.12)],
                 startPoint: .top,
                 endPoint: .bottom
             )
@@ -956,15 +1222,23 @@ struct FullPlayerView: View {
                     } label: {
                         Image(systemName: "chevron.down")
                             .font(.title3.weight(.semibold))
+                            .foregroundColor(HifiTheme.champagne)
                             .padding(8)
                     }
                     .accessibilityLabel("플레이어 닫기")
                     Spacer()
                     Text("재생 중")
                         .font(.caption.weight(.semibold))
-                        .foregroundColor(.secondary)
+                        .foregroundColor(HifiTheme.champagne)
                     Spacer()
-                    Color.clear.frame(width: 36, height: 36)
+                    Button {
+                        showDriveMode = true
+                    } label: {
+                        Text("🚗")
+                            .font(.title3)
+                            .frame(width: 36, height: 36)
+                    }
+                    .accessibilityLabel("드라이브 모드")
                 }
                 .padding(.horizontal, 10)
                 .padding(.top, 6)
@@ -972,38 +1246,48 @@ struct FullPlayerView: View {
                 if let track = store.currentTrack {
                     ScrollView {
                         VStack(spacing: 14) {
-                            // 큰 앨범 커버 (없으면 음표 플레이스홀더)
-                            if let artwork = store.currentArtwork {
-                                Image(uiImage: artwork)
-                                    .resizable()
-                                    .scaledToFill()
-                                    .frame(width: 280, height: 280)
-                                    .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
-                                    .shadow(radius: 12)
-                            } else {
-                                RoundedRectangle(cornerRadius: 22, style: .continuous)
-                                    .fill(Color(.secondarySystemBackground))
-                                    .frame(width: 280, height: 280)
-                                    .overlay(
-                                        Image(systemName: "music.note")
-                                            .font(.system(size: 84))
-                                            .foregroundColor(.secondary)
-                                    )
+                            // 큰 앨범 커버 — 얇은 골드/메탈릭 베젤 프레임
+                            Group {
+                                if let artwork = store.currentArtwork {
+                                    Image(uiImage: artwork)
+                                        .resizable()
+                                        .scaledToFill()
+                                        .frame(width: 270, height: 270)
+                                        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                                } else {
+                                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                                        .fill(HifiTheme.brushed)
+                                        .frame(width: 270, height: 270)
+                                        .overlay(
+                                            Image(systemName: "music.note")
+                                                .font(.system(size: 84))
+                                                .foregroundColor(HifiTheme.muted)
+                                        )
+                                }
                             }
+                            .padding(5)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 23, style: .continuous)
+                                    .stroke(HifiTheme.goldGradient, lineWidth: 1.5)
+                            )
+                            .shadow(color: HifiTheme.gold.opacity(0.18), radius: 14)
 
-                            VStack(spacing: 4) {
+                            VStack(spacing: 5) {
                                 Text(track.title)
                                     .font(.title2.weight(.bold))
+                                    .foregroundColor(HifiTheme.ivory)
                                     .multilineTextAlignment(.center)
                                     .lineLimit(2)
                                 Text(track.artist ?? "알 수 없는 가수")
                                     .font(.subheadline)
-                                    .foregroundColor(.secondary)
+                                    .foregroundColor(HifiTheme.muted)
                                     .lineLimit(1)
                                 Text(track.folderPath)
                                     .font(.caption2)
-                                    .foregroundColor(.secondary)
+                                    .foregroundColor(HifiTheme.muted)
                                     .lineLimit(1)
+                                FormatBadgeView(ext: track.ext)
+                                    .padding(.top, 4)
                             }
 
                             // 시크바 + 현재/전체 시간
@@ -1015,15 +1299,15 @@ struct FullPlayerView: View {
                                     ),
                                     in: 0...1
                                 )
-                                .tint(.indigo)
+                                .tint(HifiTheme.gold)
                                 HStack {
                                     Text(Self.formatTime(store.currentTime))
                                         .font(.caption2.monospacedDigit())
-                                        .foregroundColor(.secondary)
+                                        .foregroundColor(HifiTheme.muted)
                                     Spacer()
                                     Text(Self.formatTime(store.duration))
                                         .font(.caption2.monospacedDigit())
-                                        .foregroundColor(.secondary)
+                                        .foregroundColor(HifiTheme.muted)
                                 }
                             }
 
@@ -1032,31 +1316,40 @@ struct FullPlayerView: View {
                                 Button { store.toggleShuffle() } label: {
                                     Image(systemName: "shuffle")
                                         .font(.title3)
-                                        .foregroundColor(store.shuffle ? .indigo : .secondary)
+                                        .foregroundColor(store.shuffle ? HifiTheme.gold : HifiTheme.muted)
                                         .frame(width: 44, height: 44)
                                 }
                                 .accessibilityLabel(store.shuffle ? "셔플 끄기" : "셔플 켜기")
                                 Button { store.playPrevious() } label: {
                                     Image(systemName: "backward.fill")
                                         .font(.title2)
+                                        .foregroundColor(HifiTheme.ivory)
                                         .frame(width: 48, height: 48)
                                 }
                                 .accessibilityLabel("이전 곡")
                                 Button { store.togglePlayPause() } label: {
-                                    Image(systemName: store.isPlaying ? "pause.circle.fill" : "play.circle.fill")
-                                        .font(.system(size: 64))
+                                    Image(systemName: store.isPlaying ? "pause.fill" : "play.fill")
+                                        .font(.system(size: 34))
+                                        .foregroundColor(HifiTheme.gold)
+                                        .frame(width: 72, height: 72)
+                                        .background(HifiTheme.goldDim)
+                                        .clipShape(Circle())
+                                        .overlay(
+                                            Circle().stroke(HifiTheme.goldGradient, lineWidth: 1.5)
+                                        )
                                 }
                                 .accessibilityLabel(store.isPlaying ? "일시정지" : "재생")
                                 Button { store.playNext() } label: {
                                     Image(systemName: "forward.fill")
                                         .font(.title2)
+                                        .foregroundColor(HifiTheme.ivory)
                                         .frame(width: 48, height: 48)
                                 }
                                 .accessibilityLabel("다음 곡")
                                 Button { store.cycleRepeat() } label: {
                                     Image(systemName: store.repeatMode == .one ? "repeat.1" : "repeat")
                                         .font(.title3)
-                                        .foregroundColor(store.repeatMode == .off ? .secondary : .indigo)
+                                        .foregroundColor(store.repeatMode == .off ? HifiTheme.muted : HifiTheme.gold)
                                         .frame(width: 44, height: 44)
                                 }
                                 .accessibilityLabel("반복 모드")
@@ -1069,7 +1362,7 @@ struct FullPlayerView: View {
                                 Button { store.toggleFavorite(track.id) } label: {
                                     Image(systemName: isFav ? "heart.fill" : "heart")
                                         .font(.title3)
-                                        .foregroundColor(isFav ? .pink : .secondary)
+                                        .foregroundColor(isFav ? HifiTheme.roseGold : HifiTheme.muted)
                                 }
                                 .accessibilityLabel(isFav ? "즐겨찾기 해제" : "즐겨찾기")
                                 Button {
@@ -1077,7 +1370,7 @@ struct FullPlayerView: View {
                                 } label: {
                                     Image(systemName: "plus.circle")
                                         .font(.title3)
-                                        .foregroundColor(.secondary)
+                                        .foregroundColor(HifiTheme.muted)
                                 }
                                 .accessibilityLabel("플레이리스트에 담기")
                                 Button {
@@ -1085,7 +1378,7 @@ struct FullPlayerView: View {
                                 } label: {
                                     Image(systemName: "quote.bubble")
                                         .font(.title3)
-                                        .foregroundColor(showLyrics ? .indigo : .secondary)
+                                        .foregroundColor(showLyrics ? HifiTheme.gold : HifiTheme.muted)
                                 }
                                 .accessibilityLabel(showLyrics ? "가사 닫기" : "가사 보기")
                             }
@@ -1094,6 +1387,11 @@ struct FullPlayerView: View {
                             if showLyrics {
                                 lyricsPreview(track: track)
                             }
+
+                            Divider().overlay(HifiTheme.border)
+                            PlaybackSettingsPanel()
+                                .padding(.horizontal, 4)
+                                .padding(.top, 4)
                         }
                         .padding(.horizontal, 20)
                         .padding(.bottom, 24)
@@ -1101,13 +1399,16 @@ struct FullPlayerView: View {
                 } else {
                     Spacer()
                     Text("재생 중인 곡이 없습니다.")
-                        .foregroundColor(.secondary)
+                        .foregroundColor(HifiTheme.muted)
                     Spacer()
                 }
             }
         }
         .sheet(item: $playlistTargetTrack) { track in
             AddToPlaylistSheet(track: track)
+        }
+        .fullScreenCover(isPresented: $showDriveMode) {
+            DriveModeView()
         }
     }
 
@@ -1116,7 +1417,7 @@ struct FullPlayerView: View {
         if track.lrcLines.isEmpty {
             Text("이 곡과 매칭되는 가사가 없습니다.")
                 .font(.footnote)
-                .foregroundColor(.secondary)
+                .foregroundColor(HifiTheme.muted)
                 .padding(.vertical, 10)
         } else {
             ScrollViewReader { proxy in
@@ -1179,7 +1480,7 @@ struct ArtistListView: View {
             if artists.isEmpty {
                 Text("가수 정보가 없습니다. 파일명이 '가수 - 제목' 형태이거나 메타데이터 태그에 가수가 있으면 여기에 표시됩니다.")
                     .font(.footnote)
-                    .foregroundColor(.secondary)
+                    .foregroundColor(HifiTheme.muted)
                     .padding(.vertical, 12)
             } else {
                 ForEach(artists) { artist in
@@ -1187,12 +1488,12 @@ struct ArtistListView: View {
                         ArtistDetailView(artistName: artist.name, onAddPlaylist: onAddPlaylist)
                     } label: {
                         HStack(spacing: 8) {
-                            Image(systemName: "person.fill").foregroundColor(.purple)
+                            Image(systemName: "person.fill").foregroundColor(HifiTheme.champagne)
                             Text(artist.name).lineLimit(1)
                             Spacer()
                             Text("\(artist.trackCount)곡")
                                 .font(.caption)
-                                .foregroundColor(.secondary)
+                                .foregroundColor(HifiTheme.muted)
                         }
                     }
                 }
@@ -1216,10 +1517,10 @@ struct ArtistDetailView: View {
                 HStack {
                     Label("\(tracks.count)곡", systemImage: "music.note.list")
                     Spacer()
-                    Text("가수").font(.caption).foregroundColor(.secondary)
+                    Text("가수").font(.caption).foregroundColor(HifiTheme.muted)
                 }
                 .font(.caption)
-                .foregroundColor(.secondary)
+                .foregroundColor(HifiTheme.muted)
 
                 if !tracks.isEmpty {
                     PlayShuffleButtons(tracks: tracks)
@@ -1230,7 +1531,7 @@ struct ArtistDetailView: View {
                 if tracks.isEmpty {
                     Text("이 가수의 곡이 없습니다.")
                         .font(.footnote)
-                        .foregroundColor(.secondary)
+                        .foregroundColor(HifiTheme.muted)
                         .padding(.vertical, 8)
                 } else {
                     ForEach(tracks) { track in
@@ -1256,7 +1557,7 @@ struct SkippedFilesSheet: View {
                 if store.skippedFiles.isEmpty {
                     Text("불량 파일이 없습니다.")
                         .font(.footnote)
-                        .foregroundColor(.secondary)
+                        .foregroundColor(HifiTheme.muted)
                 } else {
                     Section {
                         Button {
@@ -1319,13 +1620,358 @@ struct ArtworkThumbnail: View {
             } else {
                 Image(systemName: "music.note")
                     .font(.system(size: size * 0.42))
-                    .foregroundColor(.secondary)
+                    .foregroundColor(HifiTheme.muted)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .background(Color(.tertiarySystemFill))
+                    .background(HifiTheme.gunmetal)
             }
         }
         .frame(width: size, height: size)
         .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         .accessibilityLabel("앨범 커버")
+    }
+}
+
+// MARK: - 오디오 포맷 뱃지 (Hi-Fi)
+
+struct FormatBadgeView: View {
+    let ext: String
+
+    private var upper: String { ext.uppercased() }
+    private var isHiRes: Bool {
+        let e = upper
+        return e == "FLAC" || e == "WAV" || e == "ALAC" || e == "AIFF"
+    }
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Text(upper.isEmpty ? "AUDIO" : upper)
+                .font(.system(size: 11, weight: .bold))
+                .foregroundColor(HifiTheme.gold)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(HifiTheme.goldDim)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        .stroke(HifiTheme.gold.opacity(0.55), lineWidth: 1)
+                )
+                .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+            if isHiRes {
+                Text(upper == "WAV" ? "무손실" : "HI-RES")
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundColor(HifiTheme.ivory)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Color(red: 0x2B / 255, green: 0x2A / 255, blue: 0x26 / 255))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                            .stroke(HifiTheme.champagne.opacity(0.5), lineWidth: 1)
+                    )
+                    .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+            }
+        }
+    }
+}
+
+// MARK: - 라이브러리 정리 도우미 (중복 의심 곡 · 통계)
+
+struct LibraryCleanupSheet: View {
+    @EnvironmentObject private var store: AudioPlayerStore
+    @Environment(\.dismiss) private var dismiss
+    @State private var analysis: LibraryAnalysis?
+    @State private var isLoading = true
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if isLoading || analysis == nil {
+                    Section {
+                        HStack(spacing: 10) {
+                            ProgressView().tint(HifiTheme.gold)
+                            Text("라이브러리 분석 중...")
+                                .font(.footnote)
+                                .foregroundColor(HifiTheme.muted)
+                        }
+                    }
+                } else if let analysis {
+                    Section("정리 통계") {
+                        statRow("가사(.lrc) 없는 곡", value: analysis.noLyricsCount)
+                        statRow("아티스트 정보 없는 곡", value: analysis.noArtistCount)
+                        statRow("불량 스킵 파일", value: analysis.skippedCount)
+                    }
+
+                    Section {
+                        if analysis.duplicateGroups.isEmpty {
+                            Text("중복 의심 곡이 없습니다.")
+                                .font(.footnote)
+                                .foregroundColor(HifiTheme.muted)
+                        } else {
+                            ForEach(analysis.duplicateGroups) { group in
+                                NavigationLink {
+                                    DuplicateGroupDetailView(group: group)
+                                } label: {
+                                    HStack(spacing: 8) {
+                                        Text(group.displayTitle)
+                                            .font(.subheadline)
+                                            .foregroundColor(HifiTheme.ivory)
+                                            .lineLimit(1)
+                                        Spacer()
+                                        Text("\(group.count)개")
+                                            .font(.caption)
+                                            .foregroundColor(HifiTheme.champagne)
+                                    }
+                                }
+                            }
+                        }
+                    } header: {
+                        let suffix = analysis.totalDuplicateGroups > analysis.duplicateGroups.count
+                            ? " · 상위 \(analysis.duplicateGroups.count)개 표시"
+                            : ""
+                        Text("중복 의심 곡 그룹 \(analysis.totalDuplicateGroups)개\(suffix)")
+                    } footer: {
+                        Text("제목을 공백·특수문자·대소문자 정리 후 비교한 결과입니다. 그룹을 눌러 각 파일의 폴더 경로·확장자를 확인하고 바로 재생하세요. (총 \(analysis.totalDuplicateTracks)곡)")
+                    }
+                }
+            }
+            .scrollContentBackground(.hidden)
+            .background(HifiTheme.background)
+            .navigationTitle("라이브러리 정리 도우미")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("닫기") { dismiss() }
+                }
+            }
+            .task {
+                let tracks = store.tracks
+                let skipped = store.skippedFiles.count
+                let result = await Task.detached(priority: .userInitiated) {
+                    LibraryAnalyzer.analyze(tracks: tracks, skippedCount: skipped)
+                }.value
+                analysis = result
+                isLoading = false
+            }
+        }
+    }
+
+    private func statRow(_ label: String, value: Int) -> some View {
+        HStack {
+            Text(label)
+                .font(.subheadline)
+                .foregroundColor(HifiTheme.ivory)
+            Spacer()
+            Text("\(value)")
+                .font(.subheadline.weight(.bold))
+                .foregroundColor(HifiTheme.gold)
+        }
+    }
+}
+
+struct DuplicateGroupDetailView: View {
+    @EnvironmentObject private var store: AudioPlayerStore
+    let group: DuplicateGroup
+
+    var body: some View {
+        List {
+            Section("같은 제목 \(group.count)개 파일") {
+                ForEach(group.tracks) { track in
+                    Button {
+                        store.play(track: track, customQueue: group.tracks)
+                    } label: {
+                        HStack(spacing: 10) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(track.title)
+                                    .font(.subheadline)
+                                    .foregroundColor(HifiTheme.ivory)
+                                    .lineLimit(1)
+                                Text("\(track.folderPath) · \(track.ext)")
+                                    .font(.caption2)
+                                    .foregroundColor(HifiTheme.muted)
+                                    .lineLimit(1)
+                            }
+                            Spacer()
+                            Image(systemName: "play.fill")
+                                .foregroundColor(HifiTheme.gold)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .scrollContentBackground(.hidden)
+        .background(HifiTheme.background)
+        .navigationTitle(group.displayTitle)
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+// MARK: - 드라이브 모드 (운전 중 초대형 버튼 화면)
+
+struct DriveModeView: View {
+    @EnvironmentObject private var store: AudioPlayerStore
+    @Environment(\.dismiss) private var dismiss
+
+    private var currentLyricLine: String? {
+        guard let track = store.currentTrack else { return nil }
+        let lines = track.lrcLines
+        let idx = store.activeLyricIndex
+        if idx >= 0, idx < lines.count { return lines[idx].text }
+        return lines.first?.text
+    }
+
+    private var nextLyricLine: String? {
+        guard let track = store.currentTrack else { return nil }
+        let lines = track.lrcLines
+        let idx = store.activeLyricIndex
+        if idx >= 0, idx + 1 < lines.count { return lines[idx + 1].text }
+        return nil
+    }
+
+    var body: some View {
+        ZStack {
+            LinearGradient(
+                colors: [Color(red: 0x0D / 255, green: 0x0D / 255, blue: 0x0F / 255), HifiTheme.gunmetal],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            .ignoresSafeArea()
+
+            VStack(spacing: 0) {
+                HStack {
+                    Text("🚗 드라이브 모드")
+                        .font(.headline)
+                        .foregroundColor(HifiTheme.gold)
+                    Spacer()
+                    Button {
+                        dismiss()
+                    } label: {
+                        Label("닫기", systemImage: "xmark")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundColor(HifiTheme.silver)
+                            .padding(8)
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 8)
+
+                Spacer()
+
+                if let track = store.currentTrack {
+                    Text(track.title)
+                        .font(.system(size: 34, weight: .bold))
+                        .foregroundColor(HifiTheme.ivory)
+                        .multilineTextAlignment(.center)
+                        .lineLimit(2)
+                        .padding(.horizontal, 16)
+                    Text(track.artist ?? track.folderPath)
+                        .font(.title3)
+                        .foregroundColor(HifiTheme.muted)
+                        .lineLimit(1)
+                        .padding(.top, 6)
+                    FormatBadgeView(ext: track.ext)
+                        .padding(.top, 8)
+
+                    Spacer().frame(height: 26)
+
+                    if let line = currentLyricLine, !line.isEmpty {
+                        Text(line)
+                            .font(.system(size: 30, weight: .bold))
+                            .foregroundColor(HifiTheme.gold)
+                            .multilineTextAlignment(.center)
+                            .lineLimit(2)
+                            .padding(.horizontal, 16)
+                    }
+                    if let next = nextLyricLine, !next.isEmpty {
+                        Text(next)
+                            .font(.title3)
+                            .foregroundColor(HifiTheme.muted.opacity(0.75))
+                            .multilineTextAlignment(.center)
+                            .lineLimit(2)
+                            .padding(.top, 8)
+                            .padding(.horizontal, 16)
+                    }
+                } else {
+                    Text("재생 중인 곡이 없습니다.")
+                        .font(.title3)
+                        .foregroundColor(HifiTheme.muted)
+                }
+
+                Spacer()
+
+                HStack(spacing: 40) {
+                    Button {
+                        store.toggleShuffle()
+                    } label: {
+                        VStack(spacing: 4) {
+                            Image(systemName: "shuffle").font(.title2)
+                            Text(store.shuffle ? "셔플 켬" : "셔플 끔").font(.caption2)
+                        }
+                        .foregroundColor(store.shuffle ? HifiTheme.gold : HifiTheme.muted)
+                        .frame(minWidth: 90, minHeight: 64)
+                    }
+                    Button {
+                        store.cycleRepeat()
+                    } label: {
+                        VStack(spacing: 4) {
+                            Image(systemName: store.repeatMode == .one ? "repeat.1" : "repeat").font(.title2)
+                            Text(store.repeatMode == .off ? "반복 끔" : (store.repeatMode == .one ? "한 곡 반복" : "전체 반복"))
+                                .font(.caption2)
+                        }
+                        .foregroundColor(store.repeatMode == .off ? HifiTheme.muted : HifiTheme.gold)
+                        .frame(minWidth: 90, minHeight: 64)
+                    }
+                }
+                .buttonStyle(.plain)
+                .padding(.bottom, 14)
+
+                HStack(spacing: 14) {
+                    Button {
+                        store.playPrevious()
+                    } label: {
+                        Image(systemName: "backward.fill")
+                            .font(.system(size: 42))
+                            .foregroundColor(HifiTheme.ivory)
+                            .frame(width: 104, height: 104)
+                            .background(HifiTheme.brushed)
+                            .clipShape(Circle())
+                            .overlay(Circle().stroke(HifiTheme.border, lineWidth: 1))
+                    }
+                    .accessibilityLabel("이전 곡")
+
+                    Button {
+                        store.togglePlayPause()
+                    } label: {
+                        Image(systemName: store.isPlaying ? "pause.fill" : "play.fill")
+                            .font(.system(size: 50))
+                            .foregroundColor(HifiTheme.gold)
+                            .frame(width: 140, height: 140)
+                            .background(HifiTheme.goldDim)
+                            .clipShape(Circle())
+                            .overlay(Circle().stroke(HifiTheme.goldGradient, lineWidth: 2))
+                    }
+                    .accessibilityLabel(store.isPlaying ? "일시정지" : "재생")
+
+                    Button {
+                        store.playNext()
+                    } label: {
+                        Image(systemName: "forward.fill")
+                            .font(.system(size: 42))
+                            .foregroundColor(HifiTheme.ivory)
+                            .frame(width: 104, height: 104)
+                            .background(HifiTheme.brushed)
+                            .clipShape(Circle())
+                            .overlay(Circle().stroke(HifiTheme.border, lineWidth: 1))
+                    }
+                    .accessibilityLabel("다음 곡")
+                }
+                .buttonStyle(.plain)
+                .padding(.bottom, 30)
+            }
+        }
+        .onAppear {
+            UIApplication.shared.isIdleTimerDisabled = true
+        }
+        .onDisappear {
+            UIApplication.shared.isIdleTimerDisabled = false
+        }
     }
 }

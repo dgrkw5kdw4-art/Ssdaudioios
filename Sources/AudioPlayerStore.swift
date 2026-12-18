@@ -125,6 +125,28 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
     @Published var playlists: [Playlist] = []
     @Published var lrcOffsets: [String: Double] = [:]
 
+    // ── 재생 설정 (음량 평준화 · 크로스페이드) ──────────────────────────────
+    @Published var normalizeVolume: Bool = false
+    @Published var crossfadeSeconds: Int = 0
+
+    // ── SSD 보관함 동기화 (SSDAudio_library.json) ──────────────────────────
+    @Published var lastLibrarySyncAt: Date?
+    @Published var librarySyncNotice: String?
+
+    private var localLibraryUpdatedAt: Double = 0
+    private var ssdReadOnly: Bool = false
+    private var autoSyncTask: Task<Void, Never>?
+
+    /// 크로스페이드 페이드인 시작 시각 (nil 이면 페이드인 진행 중이 아님)
+    private var fadeInStartTime: Date?
+
+    static let normalizeVolumeKey = "ssd_audio_normalize_volume_v1"
+    static let crossfadeSecondsKey = "ssd_audio_crossfade_seconds_v1"
+    static let lastSyncKey = "ssd_audio_last_sync_v1"
+    static let libraryUpdatedKey = "ssd_audio_library_updated_v1"
+    /// 음량 평준화 시 안정화 기본 볼륨 (0.85~1.0 범위)
+    static let normalizedBaseVolume: Float = 0.90
+
     enum RepeatMode { case off, all, one }
 
     /// 재생 큐의 원본. `.library` 는 store.tracks 를 그대로 읽어 수십만 곡에서도
@@ -539,6 +561,7 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
                 self.statusMessage = status
                 self.isScanning = false
                 self.startBackgroundArtistIndexing()
+                self.autoSyncLibraryFromSSD(rootURL: url)
             }
         }
     }
@@ -598,6 +621,7 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
             customQueueIndex = -1
         }
         connectedRootPath = rootPath
+        ssdReadOnly = false
 
         // 캐시 선표시로 이미 같은 라이브러리를 보여 주고 있으면 다시 읽지 않고 연결 상태만 갱신한다.
         if !forceRescan, cacheShownRootPath == rootPath, !tracks.isEmpty {
@@ -608,6 +632,7 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
             }
             statusMessage = status
             startBackgroundArtistIndexing()
+            autoSyncLibraryFromSSD(rootURL: url)
             return true
         }
 
@@ -643,6 +668,7 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
                     }
                     self.statusMessage = status
                     self.startBackgroundArtistIndexing()
+                    self.autoSyncLibraryFromSSD(rootURL: url)
                 }
                 return
             }
@@ -689,6 +715,7 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
                         }
                         self.statusMessage = status
                         self.startBackgroundArtistIndexing()
+                        self.autoSyncLibraryFromSSD(rootURL: url)
                     }
 
                     // 다음 실행을 위한 인덱스 캐시 저장 (증분 결과)
@@ -746,6 +773,7 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
                 }
                 self.statusMessage = status
                 self.startBackgroundArtistIndexing()
+                self.autoSyncLibraryFromSSD(rootURL: url)
             }
 
             // 4) 다음 실행을 위한 로컬 인덱스 캐시 저장 (백그라운드)
@@ -1461,7 +1489,7 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
         playInternal(track: track, isAutoSkip: false)
     }
 
-    private func playInternal(track: TrackItem, isAutoSkip: Bool = false) {
+    private func playInternal(track: TrackItem, isAutoSkip: Bool = false, crossfadeIn: Bool = false) {
         if !isAutoSkip {
             consecutivePlaybackFailures = 0
         }
@@ -1476,6 +1504,7 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
         stopTimer()
         isPlaying = false
         isLoadingTrack = true
+        fadeInStartTime = nil
         currentTrack = playable
         currentTime = 0
         duration = 0
@@ -1541,6 +1570,10 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
                 }
 
                 player.delegate = self
+                // 자동으로 다음 곡이 시작될 때(크로스페이드 ON)만 0 볼륨에서 페이드인한다.
+                let useFadeIn = crossfadeIn && self.crossfadeSeconds > 0
+                player.volume = useFadeIn ? 0 : self.baseVolume
+                self.fadeInStartTime = useFadeIn ? Date() : nil
                 player.play()
                 self.audioPlayer = player
                 self.consecutivePlaybackFailures = 0
@@ -1615,6 +1648,8 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
         if player.isPlaying {
             player.pause()
             isPlaying = false
+            fadeInStartTime = nil
+            player.volume = baseVolume
             stopTimer()
         } else {
             player.play()
@@ -1630,12 +1665,14 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
         player.currentTime = clamped
         currentTime = clamped
         syncLyricIndex()
+        updateVolumeForCrossfade()
         updateNowPlayingInfo()
     }
 
     func playNext(autoEnded: Bool = false) {
         let count = queueCount
         guard count > 0 else { return }
+        let fadeIn = autoEnded && crossfadeSeconds > 0
         if shuffle, count > 1 {
             // O(1) 인덱스 접근: 전체 배열을 섞거나 복사하지 않는다.
             var idx = Int.random(in: 0..<count)
@@ -1644,14 +1681,14 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
             }
             if let item = queueTrack(at: idx) {
                 customQueueIndex = idx
-                playInternal(track: item)
+                playInternal(track: item, crossfadeIn: fadeIn)
                 return
             }
         }
         guard let idx = currentQueueIndex() else {
             if let first = queueTrack(at: 0) {
                 customQueueIndex = 0
-                playInternal(track: first)
+                playInternal(track: first, crossfadeIn: fadeIn)
             }
             return
         }
@@ -1663,11 +1700,11 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
             }
             if let first = queueTrack(at: 0) {
                 customQueueIndex = 0
-                playInternal(track: first)
+                playInternal(track: first, crossfadeIn: fadeIn)
             }
         } else if let next = queueTrack(at: idx + 1) {
             customQueueIndex = idx + 1
-            playInternal(track: next)
+            playInternal(track: next, crossfadeIn: fadeIn)
         }
     }
 
@@ -1696,6 +1733,13 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
     func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
         if repeatMode == .one {
             seek(to: 0)
+            if crossfadeSeconds > 0 {
+                fadeInStartTime = Date()
+                player.volume = 0
+            } else {
+                fadeInStartTime = nil
+                player.volume = baseVolume
+            }
             player.play()
         } else {
             playNext(autoEnded: true)
@@ -1715,7 +1759,63 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
                 guard let self, let player = self.audioPlayer else { return }
                 self.currentTime = player.currentTime
                 self.syncLyricIndex()
+                self.updateVolumeForCrossfade()
             }
+        }
+    }
+
+    // MARK: - 음량 평준화 · 크로스페이드
+
+    /// 음량 평준화 ON 시 안정화 기본 볼륨(0.90, 0.85~1.0 범위), OFF 시 1.0
+    var baseVolume: Float {
+        normalizeVolume ? Self.normalizedBaseVolume : 1.0
+    }
+
+    /// 음량 평준화 ON/OFF 설정 (UserDefaults 저장)
+    func setNormalizeVolume(_ enabled: Bool) {
+        normalizeVolume = enabled
+        UserDefaults.standard.set(enabled, forKey: Self.normalizeVolumeKey)
+        updateVolumeForCrossfade(force: true)
+    }
+
+    /// 크로스페이드 길이(끔 0 / 2 / 4 / 6초, UserDefaults 저장)
+    func setCrossfadeSeconds(_ seconds: Int) {
+        let valid = Crossfade.normalizeSeconds(seconds)
+        crossfadeSeconds = valid
+        UserDefaults.standard.set(valid, forKey: Self.crossfadeSecondsKey)
+        if valid == 0 {
+            fadeInStartTime = nil
+            audioPlayer?.volume = baseVolume
+        } else {
+            updateVolumeForCrossfade(force: true)
+        }
+    }
+
+    /// 현재 재생 위치·페이드인 경과 시간으로부터 실제 출력 볼륨을 계산해 적용한다.
+    func updateVolumeForCrossfade(force: Bool = false) {
+        guard let player = audioPlayer else { return }
+        let base = baseVolume
+        let cf = Double(crossfadeSeconds)
+        var fade = 1.0
+        if cf > 0 {
+            if let started = fadeInStartTime {
+                let elapsed = Date().timeIntervalSince(started)
+                let f = Crossfade.fadeIn(elapsed: elapsed, duration: cf)
+                if f >= 1.0 {
+                    fadeInStartTime = nil
+                } else {
+                    fade = min(fade, f)
+                }
+            }
+            let remaining = player.duration - player.currentTime
+            // 아주 짧은 곡(크로스페이드 2배 이하)은 페이드아웃을 생략한다.
+            if player.isPlaying && player.duration > cf * 2 && remaining > 0 && remaining <= cf {
+                fade = min(fade, Crossfade.fadeOut(remaining: remaining, duration: cf))
+            }
+        }
+        let target = Crossfade.effectiveVolume(base: base, fadeIn: fade, fadeOut: 1)
+        if force || abs(player.volume - target) > 0.004 {
+            player.volume = target
         }
     }
 
@@ -1807,7 +1907,7 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
     func toggleFavorite(_ trackId: String) {
         if favorites.contains(trackId) { favorites.remove(trackId) }
         else { favorites.insert(trackId) }
-        saveLibrary()
+        saveLibrary(syncToSSD: true)
     }
 
     @discardableResult
@@ -1816,7 +1916,7 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
         guard !trimmed.isEmpty else { return nil }
         let playlist = Playlist(name: trimmed)
         playlists.append(playlist)
-        saveLibrary()
+        saveLibrary(syncToSSD: true)
         return playlist
     }
 
@@ -1824,12 +1924,12 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
         let trimmed = newName.trimmingCharacters(in: .whitespaces)
         guard !trimmed.isEmpty, let idx = playlists.firstIndex(where: { $0.id == id }) else { return }
         playlists[idx].name = trimmed
-        saveLibrary()
+        saveLibrary(syncToSSD: true)
     }
 
     func deletePlaylist(_ id: String) {
         playlists.removeAll { $0.id == id }
-        saveLibrary()
+        saveLibrary(syncToSSD: true)
     }
 
     func toggleTrack(_ trackId: String, inPlaylist playlistId: String) {
@@ -1839,7 +1939,7 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
         } else {
             playlists[idx].trackIds.append(trackId)
         }
-        saveLibrary()
+        saveLibrary(syncToSSD: true)
     }
 
     /// 플레이리스트에서 지정한 순번들의 곡을 삭제한다.
@@ -1850,7 +1950,7 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
         for offset in valid {
             playlists[idx].trackIds.remove(at: offset)
         }
-        saveLibrary()
+        saveLibrary(syncToSSD: true)
     }
 
     /// 플레이리스트 안의 곡 순서를 옮긴다. (SwiftUI onMove 의 fromOffsets/toOffset 규약)
@@ -1868,10 +1968,25 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
         let insertIndex = max(0, min(ids.count, destination - removedBeforeDestination))
         ids.insert(contentsOf: moving, at: insertIndex)
         playlists[idx].trackIds = ids
-        saveLibrary()
+        saveLibrary(syncToSSD: true)
     }
 
-    private func saveLibrary() {
+    /// 로컬 보관함(즐겨찾기·플레이리스트·가사 오프셋)을 UserDefaults 에 저장한다.
+    /// [syncToSSD] 가 true(즐겨찾기·플레이리스트 변경)이면 SSD 가 연결되어 있을 때
+    /// SSDAudio_library.json 도 백그라운드에서 갱신한다. (읽기 전용 SSD 는 조용히 건너뜀)
+    private func saveLibrary(syncToSSD: Bool = false) {
+        let now = Date().timeIntervalSince1970
+        if syncToSSD {
+            localLibraryUpdatedAt = now
+            UserDefaults.standard.set(now, forKey: Self.libraryUpdatedKey)
+        }
+        persistLibraryLocally()
+        if syncToSSD {
+            scheduleAutoWriteToSSD()
+        }
+    }
+
+    private func persistLibraryLocally() {
         let payload = SavedLibraryData(
             favorites: Array(favorites),
             playlists: playlists,
@@ -1882,8 +1997,163 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
         }
     }
 
+    // MARK: - SSD 보관함 동기화 (SSDAudio_library.json)
+
+    private func currentSSDLibraryFile(updatedAtSeconds: Double) -> SSDLibraryFile {
+        LibrarySync.makeFile(
+            favorites: favorites,
+            playlists: playlists,
+            updatedAt: updatedAtSeconds
+        )
+    }
+
+    /// 플레이리스트·즐겨찾기 변경 후 SSD 가 연결되어 있으면 0.4초 디바운스로 자동 저장한다.
+    private func scheduleAutoWriteToSSD() {
+        guard let root = connectedRootURL else { return }
+        if ssdReadOnly { return }
+        autoSyncTask?.cancel()
+        let file = currentSSDLibraryFile(updatedAtSeconds: localLibraryUpdatedAt)
+        autoSyncTask = Task.detached(priority: .utility) { [weak self] in
+            try? await Task.sleep(nanoseconds: 400_000_000)
+            if Task.isCancelled { return }
+            let ok = LibrarySync.write(file, to: root)
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                if ok {
+                    let now = Date()
+                    self.lastLibrarySyncAt = now
+                    UserDefaults.standard.set(now.timeIntervalSince1970, forKey: Self.lastSyncKey)
+                    self.librarySyncNotice = "SSD에 자동 저장됨"
+                } else {
+                    self.ssdReadOnly = true
+                    self.librarySyncNotice = "SSD가 읽기 전용이라 동기화를 건너뛰었습니다."
+                }
+            }
+        }
+    }
+
+    /// [SSD에 저장]: 현재 즐겨찾기·플레이리스트를 SSD 루트의 SSDAudio_library.json 에 쓴다.
+    func saveLibraryToSSD() {
+        guard let root = connectedRootURL else {
+            librarySyncNotice = "SSD가 연결되어 있지 않습니다."
+            return
+        }
+        let now = Date()
+        let file = currentSSDLibraryFile(updatedAtSeconds: now.timeIntervalSince1970)
+        let playlistCount = playlists.count
+        let favoriteCount = favorites.count
+        librarySyncNotice = "SSD에 저장 중..."
+        Task.detached(priority: .userInitiated) {
+            let ok = LibrarySync.write(file, to: root)
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                if ok {
+                    self.ssdReadOnly = false
+                    self.localLibraryUpdatedAt = now.timeIntervalSince1970
+                    self.lastLibrarySyncAt = now
+                    UserDefaults.standard.set(now.timeIntervalSince1970, forKey: Self.libraryUpdatedKey)
+                    UserDefaults.standard.set(now.timeIntervalSince1970, forKey: Self.lastSyncKey)
+                    self.librarySyncNotice = "SSD에 저장 완료 (플레이리스트 \(playlistCount) · 즐겨찾기 \(favoriteCount))"
+                } else {
+                    self.ssdReadOnly = true
+                    self.librarySyncNotice = "SSD에 쓸 수 없어 저장을 건너뛰었습니다 (읽기 전용)."
+                }
+            }
+        }
+    }
+
+    /// [SSD에서 불러오기]: SSD 루트의 SSDAudio_library.json 을 읽어 로컬과 합집합 병합한다.
+    func loadLibraryFromSSD() {
+        guard let root = connectedRootURL else {
+            librarySyncNotice = "SSD가 연결되어 있지 않습니다."
+            return
+        }
+        librarySyncNotice = "SSD에서 불러오는 중..."
+        Task.detached(priority: .userInitiated) {
+            let remote = LibrarySync.read(from: root)
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                guard let remote else {
+                    self.librarySyncNotice = "SSD에 SSDAudio_library.json 파일이 없습니다."
+                    return
+                }
+                self.applyRemoteLibrary(remote, rootURL: root, writeBack: true, prefix: "SSD에서 불러왔습니다")
+            }
+        }
+    }
+
+    /// SSD 연결/스캔 완료 후: SSD 파일이 로컬보다 최신이거나 로컬이 비어 있으면 자동 병합한다.
+    private func autoSyncLibraryFromSSD(rootURL: URL) {
+        ssdReadOnly = false
+        Task.detached(priority: .utility) { [weak self] in
+            let remote = LibrarySync.read(from: rootURL)
+            await MainActor.run { [weak self] in
+                guard let self, let remote, !LibrarySync.isEmpty(remote) else { return }
+                let localIsEmpty = self.favorites.isEmpty && self.playlists.isEmpty
+                let local = SSDLibraryFile(
+                    version: LibrarySync.currentVersion,
+                    updatedAt: self.localLibraryUpdatedAt,
+                    favorites: self.favorites.sorted(),
+                    playlists: self.playlists
+                )
+                if LibrarySync.shouldLoadRemote(local: local, remote: remote, localIsEmpty: localIsEmpty) {
+                    self.applyRemoteLibrary(
+                        remote,
+                        rootURL: rootURL,
+                        writeBack: true,
+                        prefix: "SSD 라이브러리를 자동 병합했습니다"
+                    )
+                }
+            }
+        }
+    }
+
+    private func applyRemoteLibrary(
+        _ remote: SSDLibraryFile,
+        rootURL: URL,
+        writeBack: Bool,
+        prefix: String
+    ) {
+        let now = Date()
+        let local = SSDLibraryFile(
+            version: LibrarySync.currentVersion,
+            updatedAt: localLibraryUpdatedAt,
+            favorites: favorites.sorted(),
+            playlists: playlists
+        )
+        let merged = LibrarySync.merge(local: local, remote: remote, now: now.timeIntervalSince1970)
+        favorites = Set(merged.favorites)
+        playlists = merged.playlists
+        localLibraryUpdatedAt = now.timeIntervalSince1970
+        UserDefaults.standard.set(now.timeIntervalSince1970, forKey: Self.libraryUpdatedKey)
+        persistLibraryLocally()
+        lastLibrarySyncAt = now
+        UserDefaults.standard.set(now.timeIntervalSince1970, forKey: Self.lastSyncKey)
+        librarySyncNotice = "\(prefix) (플레이리스트 \(playlists.count) · 즐겨찾기 \(favorites.count))"
+        if writeBack {
+            let outFile = currentSSDLibraryFile(updatedAtSeconds: now.timeIntervalSince1970)
+            Task.detached(priority: .utility) { [weak self] in
+                let ok = LibrarySync.write(outFile, to: rootURL)
+                if !ok {
+                    await MainActor.run { [weak self] in
+                        self?.ssdReadOnly = true
+                        self?.librarySyncNotice = "\(prefix) · SSD가 읽기 전용이라 병합 결과는 기기에만 저장했습니다."
+                    }
+                }
+            }
+        }
+    }
+
     private func loadSavedLibrary() {
-        guard let data = UserDefaults.standard.data(forKey: libraryStorageKey),
+        let defaults = UserDefaults.standard
+        normalizeVolume = defaults.bool(forKey: Self.normalizeVolumeKey)
+        crossfadeSeconds = Crossfade.normalizeSeconds(defaults.integer(forKey: Self.crossfadeSecondsKey))
+        let lastSync = defaults.double(forKey: Self.lastSyncKey)
+        if lastSync > 0 {
+            lastLibrarySyncAt = Date(timeIntervalSince1970: lastSync)
+        }
+        localLibraryUpdatedAt = defaults.double(forKey: Self.libraryUpdatedKey)
+        guard let data = defaults.data(forKey: libraryStorageKey),
               let decoded = try? JSONDecoder().decode(SavedLibraryData.self, from: data) else { return }
         favorites = Set(decoded.favorites)
         playlists = decoded.playlists
