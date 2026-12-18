@@ -8,16 +8,20 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import com.google.common.util.concurrent.ListenableFuture
-import com.ssdaudio.android.core.CachedTrack
+import com.ssdaudio.android.core.ArtistIndex
+import com.ssdaudio.android.core.ArtistSummary
 import com.ssdaudio.android.core.FolderNode
 import com.ssdaudio.android.core.FolderTree
 import com.ssdaudio.android.core.IndexCacheCodec
@@ -29,6 +33,7 @@ import com.ssdaudio.android.core.PlaybackQueue
 import com.ssdaudio.android.core.Playlist
 import com.ssdaudio.android.core.RepeatMode
 import com.ssdaudio.android.core.SavedLibraryData
+import com.ssdaudio.android.core.SkippedFile
 import com.ssdaudio.android.core.TrackItem
 import com.ssdaudio.android.data.SafLibrary
 import kotlinx.coroutines.Dispatchers
@@ -41,7 +46,10 @@ import kotlinx.coroutines.withContext
 /**
  * 앱 전체 상태(라이브러리·연결·재생·보관함)를 보유하는 ViewModel.
  * - SAF 폴더 연결/캐시 우선 복원/수동 재스캔
+ * - 불량 파일(0바이트·접근 불가·손상) 스킵 기록 및 재생 실패 시 자동 다음 곡
+ * - 백그라운드 아티스트 태그 인덱싱(MediaMetadataRetriever) 및 가수 검색/모아보기
  * - Media3 MediaController 로 PlaybackService(ExoPlayer) 제어
+ *   (수십만 곡 전체를 setMediaItems 로 넘기지 않고 "현재 곡 1개"만 넘긴다)
  * - 즐겨찾기·플레이리스트·가사 오프셋 영구 저장
  */
 class PlayerViewModel(application: Application) : AndroidViewModel(application) {
@@ -62,11 +70,17 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         private set
     var libraryVersion by mutableIntStateOf(0)
         private set
+    /** 가수 인덱스가 바뀔 때(새 가수 발견/라이브러리 교체) 증가 */
+    var artistVersion by mutableIntStateOf(0)
+        private set
     var connectedRootName by mutableStateOf<String?>(null)
         private set
     var statusMessage by mutableStateOf("최초 1회 SSD 음악 폴더를 선택해 주세요.")
         private set
     var isScanning by mutableStateOf(false)
+        private set
+    /** 스캔·태그 인덱싱·재생 중 건너뛴 불량 파일 목록 (상대 경로 + 사유) */
+    var skippedFiles by mutableStateOf<List<SkippedFile>>(emptyList())
         private set
 
     // ── 재생 상태 ────────────────────────────────────────────────────────
@@ -83,6 +97,9 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     var repeatMode by mutableStateOf(RepeatMode.OFF)
         private set
     var activeLyricIndex by mutableStateOf(-1)
+        private set
+    /** 현재 재생 중인 곡 1곡의 앨범 커버 (태그 아트워크). 없으면 null. 캐시 JSON 에는 저장하지 않는다. */
+    var currentArtwork by mutableStateOf<ImageBitmap?>(null)
         private set
 
     // ── 보관함 상태 ──────────────────────────────────────────────────────
@@ -104,6 +121,24 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     private var mountRetryScheduled = false
     private var mountRetryJob: Job? = null
     private val parsedLyrics = HashMap<String, List<LrcLine>>()
+
+    // O(1) 조회용 인덱스 (Compose 상태 tracksById 도 같은 맵을 가리킨다)
+    private val tracksByIdMap = HashMap<String, TrackItem>()
+    private val trackIndexById = HashMap<String, Int>()
+    private val tagCheckedIds = HashSet<String>()
+
+    // 가수(아티스트) 인덱스: key(소문자) -> 곡 id 목록 / 표시 이름
+    private val artistIdsByKey = HashMap<String, MutableList<String>>()
+    private val artistNameByKey = HashMap<String, String>()
+    private var artistSummariesCache: List<ArtistSummary>? = null
+
+    // 인덱스 캐시(아티스트 태그 반영 저장용) 및 백그라운드 태그 인덱싱 상태
+    private var currentCache: LibraryIndexCache? = null
+    private var tagIndexGeneration = 0
+    private var tagIndexJob: Job? = null
+    private var consecutivePlaybackFailures = 0
+    private var playbackEntryGeneration = 0
+    private var artworkJob: Job? = null
 
     init {
         loadSavedLibrary()
@@ -144,6 +179,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             val c = controller ?: return
             when (playbackState) {
                 Player.STATE_READY -> {
+                    consecutivePlaybackFailures = 0
                     if (c.duration > 0) durationMs = c.duration
                     positionMs = c.currentPosition.coerceAtLeast(0L)
                 }
@@ -151,14 +187,21 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                     isPlaying = false
                     if (c.duration > 0) positionMs = c.duration
                     updateActiveLyric()
+                    onTrackEnded()
                 }
             }
+        }
+
+        override fun onPlayerError(error: PlaybackException) {
+            // 손상된 파일이거나 디코딩할 수 없는 파일: 경로·사유를 기록하고 다음 곡으로 스킵
+            val failedId = currentTrack?.id ?: queue.currentId ?: return
+            recordSkipped(failedId, "재생 실패")
+            handlePlaybackFailure()
         }
 
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
             val c = controller
             if (c != null) {
-                queue.syncIndex(c.currentMediaItemIndex)
                 durationMs = c.duration.takeIf { it > 0 } ?: 0L
                 positionMs = 0L
             }
@@ -185,13 +228,11 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         isPlaying = c.isPlaying
         durationMs = c.duration.takeIf { it > 0 } ?: 0L
         positionMs = c.currentPosition.coerceAtLeast(0L)
-        val ids = (0 until c.mediaItemCount).mapNotNull { c.getMediaItemAt(it).mediaId }
-        if (ids.isNotEmpty() && queue.orderIds != ids) {
-            queue.restoreOrder(ids, c.currentMediaItemIndex)
-        }
         shuffle = queue.shuffle
-        val id = c.currentMediaItem?.mediaId
-        currentTrack = id?.let { tracksById[it] }
+        repeatMode = queue.repeatMode
+        // ExoPlayer 에는 현재 곡 1개만 들어 있으므로 미디어 목록으로 큐를 재구성하지 않는다.
+        val id = c.currentMediaItem?.mediaId ?: queue.currentId
+        currentTrack = id?.let { tracksById[it] } ?: currentTrack
         currentTrack?.let { ensureLyricsLoaded(it) }
         updateActiveLyric()
     }
@@ -262,6 +303,26 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         lrcOffsets = LibraryOps.nudgeLrcOffset(lrcOffsets, id, delta)
         saveLibrary()
         updateActiveLyric()
+    }
+
+    // ── 불량 파일 기록 ──────────────────────────────────────────────────
+
+    /** 같은 경로가 이미 있으면 사유만 갱신하고, 없으면 목록에 추가한다. */
+    fun recordSkipped(path: String, reason: String) {
+        val current = skippedFiles
+        val idx = current.indexOfFirst { it.path == path }
+        if (idx >= 0) {
+            if (current[idx].reason == reason) return
+            val updated = ArrayList(current)
+            updated[idx] = SkippedFile(path, reason)
+            skippedFiles = updated
+        } else {
+            skippedFiles = current + SkippedFile(path, reason)
+        }
+    }
+
+    fun clearSkippedFiles() {
+        skippedFiles = emptyList()
     }
 
     // ── SSD 연결 (SAF) 및 스캔 ───────────────────────────────────────────
@@ -343,8 +404,11 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         val tracks: List<TrackItem>?,
         val byFolder: Map<String, List<TrackItem>>,
         val tree: List<FolderNode>,
+        val cache: LibraryIndexCache?,
+        val checkedIds: Set<String>,
         val cached: Boolean,
         val lrcCount: Int,
+        val skipped: List<SkippedFile> = emptyList(),
         val failed: Boolean = false
     )
 
@@ -374,12 +438,19 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                         val restored = saf.restoreTracks(cache, treeUri)
                         val byFolder = FolderTree.groupTracksByFolder(restored)
                         val tree = FolderTree.buildFolderTree(byFolder)
+                        val checked = HashSet<String>()
+                        for (c in cache.tracks) {
+                            if (!c.artist.isNullOrBlank() || c.artistChecked) checked.add(c.id)
+                        }
                         return@withContext ConnectOutcome(
                             tracks = restored,
                             byFolder = byFolder,
                             tree = tree,
+                            cache = cache,
+                            checkedIds = checked,
                             cached = true,
-                            lrcCount = restored.count { it.lrcUri != null }
+                            lrcCount = restored.count { it.lrcUri != null },
+                            skipped = cache.skippedFiles
                         )
                     }
                 }
@@ -402,30 +473,35 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                 )
                 if (scanned == null) {
                     return@withContext if (generation != scanGeneration) {
-                        ConnectOutcome(null, emptyMap(), emptyList(), cached = false, lrcCount = 0)
+                        ConnectOutcome(null, emptyMap(), emptyList(), null, emptySet(), cached = false, lrcCount = 0)
                     } else {
-                        ConnectOutcome(null, emptyMap(), emptyList(), cached = false, lrcCount = 0, failed = true)
+                        ConnectOutcome(null, emptyMap(), emptyList(), null, emptySet(), cached = false, lrcCount = 0, failed = true)
                     }
                 }
 
                 // 3) 다음 실행을 위한 로컬 인덱스 캐시 저장
-                saf.saveCache(
-                    LibraryIndexCache(
-                        rootTreeUri = treeUri.toString(),
-                        rootDocId = rootDocId,
-                        rootName = rootName,
-                        savedAt = System.currentTimeMillis(),
-                        tracks = scanned.cachedTracks
-                    )
+                val cacheObj = LibraryIndexCache(
+                    rootTreeUri = treeUri.toString(),
+                    rootDocId = rootDocId,
+                    rootName = rootName,
+                    savedAt = System.currentTimeMillis(),
+                    tracks = scanned.cachedTracks,
+                    skippedFiles = scanned.skipped
                 )
+                saf.saveCache(cacheObj)
                 val byFolder = FolderTree.groupTracksByFolder(scanned.tracks)
                 val tree = FolderTree.buildFolderTree(byFolder)
+                val checked = HashSet<String>()
+                for (t in scanned.tracks) if (!t.artist.isNullOrBlank()) checked.add(t.id)
                 ConnectOutcome(
                     tracks = scanned.tracks,
                     byFolder = byFolder,
                     tree = tree,
+                    cache = cacheObj,
+                    checkedIds = checked,
                     cached = false,
-                    lrcCount = scanned.lrcCount
+                    lrcCount = scanned.lrcCount,
+                    skipped = scanned.skipped
                 )
             }
 
@@ -436,42 +512,207 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                 if (outcome.failed) statusMessage = "$rootName 스캔 실패 · 폴더 접근을 확인해 주세요."
                 return@launch
             }
-            applyLibrary(list, outcome.byFolder, outcome.tree)
+            applyLibrary(list, outcome.byFolder, outcome.tree, outcome.cache, outcome.checkedIds, outcome.skipped)
             statusMessage = if (outcome.cached) {
                 "$rootName 연결됨 · ${list.size}곡 (캐시)"
             } else {
                 "$rootName ${list.size}곡 스캔 완료 (LRC ${outcome.lrcCount}개)"
             }
+            if (outcome.skipped.isNotEmpty()) {
+                statusMessage = statusMessage + " · 불량 ${outcome.skipped.size}건 스킵"
+            }
+            startBackgroundTagIndexing()
         }
     }
 
     private fun applyLibrary(
         newTracks: List<TrackItem>,
         byFolder: Map<String, List<TrackItem>>,
-        tree: List<FolderNode>
+        tree: List<FolderNode>,
+        cache: LibraryIndexCache?,
+        checkedIds: Set<String>,
+        skipped: List<SkippedFile>
     ) {
-        val index = HashMap<String, TrackItem>(newTracks.size)
-        for (track in newTracks) index[track.id] = track
-        tracksById = index
+        tracksByIdMap.clear()
+        trackIndexById.clear()
+        for ((i, track) in newTracks.withIndex()) {
+            tracksByIdMap[track.id] = track
+            trackIndexById[track.id] = i
+        }
+        tracksById = tracksByIdMap
         tracksByFolder = byFolder
         folderTree = tree
         tracks = newTracks
+        currentCache = cache
+        skippedFiles = skipped
+
+        // 가수 인덱스 재구성 (O(N))
+        artistIdsByKey.clear()
+        artistNameByKey.clear()
+        val grouping = ArtistIndex.groupTracks(newTracks)
+        artistIdsByKey.putAll(grouping.idsByKey)
+        artistNameByKey.putAll(grouping.nameByKey)
+        artistSummariesCache = null
+        artistVersion += 1
+
+        // 이미 가수가 있거나 태그 확인을 마친 곡은 다음 실행에서 다시 파일을 열지 않는다.
+        tagCheckedIds.clear()
+        tagCheckedIds.addAll(checkedIds)
+        for (t in newTracks) if (!t.artist.isNullOrBlank()) tagCheckedIds.add(t.id)
+
         libraryVersion += 1
 
         val currentId = currentTrack?.id ?: controller?.currentMediaItem?.mediaId
         if (currentId != null) {
-            currentTrack = index[currentId]
+            currentTrack = tracksByIdMap[currentId]
             currentTrack?.let { ensureLyricsLoaded(it) }
+        }
+    }
+
+    // ── 백그라운드 아티스트 태그 인덱싱 ──────────────────────────────────
+
+    /**
+     * artist 가 비어 있는 곡만 골라 낮은 우선순위로 조금씩(배치 단위) 메타데이터 태그를 읽어
+     * artist 를 채우고 주기적으로 인덱스 캐시에 저장한다. UI/재생을 막지 않도록
+     * 파일 읽기는 IO, 상태 반영은 메인에서 배치 단위로만 수행한다.
+     */
+    private fun startBackgroundTagIndexing() {
+        tagIndexGeneration += 1
+        val generation = tagIndexGeneration
+        tagIndexJob?.cancel()
+        val snapshot = tracks
+        val checkedSnapshot = HashSet(tagCheckedIds)
+        if (snapshot.none { it.artist.isNullOrBlank() && it.id !in checkedSnapshot }) return
+
+        tagIndexJob = viewModelScope.launch {
+            val candidates = withContext(Dispatchers.Default) {
+                snapshot.filter { it.artist.isNullOrBlank() && it.id !in checkedSnapshot }
+            }
+            if (generation != tagIndexGeneration) return@launch
+
+            val batchIds = ArrayList<String>(TAG_BATCH_SIZE)
+            val batchArtists = ArrayList<String?>(TAG_BATCH_SIZE)
+            val batchFailed = ArrayList<Boolean>(TAG_BATCH_SIZE)
+            var sinceSave = 0
+            var lastSaveAt = System.currentTimeMillis()
+
+            for (track in candidates) {
+                if (generation != tagIndexGeneration || !isActive) break
+                val result = withContext(Dispatchers.IO) { saf.readArtistTag(track.uri) }
+                batchIds.add(track.id)
+                batchArtists.add(result.artist?.trim()?.takeIf { it.isNotEmpty() })
+                batchFailed.add(result.failed)
+                if (batchIds.size >= TAG_BATCH_SIZE) {
+                    applyArtistTagResults(generation, batchIds, batchArtists, batchFailed)
+                    sinceSave += batchIds.size
+                    batchIds.clear()
+                    batchArtists.clear()
+                    batchFailed.clear()
+                    delay(TAG_BATCH_YIELD_MS)
+                    val now = System.currentTimeMillis()
+                    if (sinceSave >= TAG_SAVE_INTERVAL || now - lastSaveAt >= TAG_SAVE_MAX_MS) {
+                        sinceSave = 0
+                        lastSaveAt = now
+                        persistCacheWithArtists(generation)
+                    }
+                }
+            }
+            if (batchIds.isNotEmpty()) {
+                applyArtistTagResults(generation, batchIds, batchArtists, batchFailed)
+            }
+            persistCacheWithArtists(generation)
+        }
+    }
+
+    private fun applyArtistTagResults(
+        generation: Int,
+        ids: List<String>,
+        artists: List<String?>,
+        failed: List<Boolean>
+    ) {
+        if (generation != tagIndexGeneration) return
+        var changed = false
+        var artistChanged = false
+        var updated: ArrayList<TrackItem>? = null
+        var newSkipped: ArrayList<SkippedFile>? = null
+        for (i in ids.indices) {
+            val id = ids[i]
+            tagCheckedIds.add(id)
+            if (failed[i]) {
+                (newSkipped ?: ArrayList<SkippedFile>().also { newSkipped = it })
+                    .add(SkippedFile(id, "메타데이터 손상"))
+            }
+            val artist = artists[i] ?: continue
+            val idx = trackIndexById[id] ?: continue
+            val list = updated ?: ArrayList(tracks).also { updated = it }   // 배치당 1회만 복사
+            val old = list[idx]
+            if (!old.artist.isNullOrBlank()) continue
+            val newTrack = old.copy(artist = artist)
+            list[idx] = newTrack
+            tracksByIdMap[id] = newTrack
+            val k = ArtistIndex.key(artist)
+            if (!artistNameByKey.containsKey(k)) {
+                artistNameByKey[k] = artist
+                artistChanged = true
+            }
+            artistIdsByKey.getOrPut(k) { ArrayList() }.add(id)
+            changed = true
+        }
+        if (changed) {
+            updated?.let { tracks = it }
+            val cur = currentTrack
+            if (cur != null) {
+                val updatedCur = tracksByIdMap[cur.id]
+                if (updatedCur != null && updatedCur !== cur) currentTrack = updatedCur
+            }
+            if (artistChanged) {
+                artistSummariesCache = null
+                artistVersion += 1
+            }
+        }
+        newSkipped?.forEach { recordSkipped(it.path, it.reason) }
+    }
+
+    /** 현재 가수 인덱스와 태그 확인 상태를 인덱스 캐시에 반영해 저장한다. (백그라운드 IO) */
+    private fun persistCacheWithArtists(generation: Int) {
+        if (generation != tagIndexGeneration) return
+        val base = currentCache ?: return
+        val snapshot = tracks
+        val checkedSnapshot = HashSet(tagCheckedIds)
+        viewModelScope.launch(Dispatchers.IO) {
+            val artistById = HashMap<String, String>(snapshot.size)
+            for (t in snapshot) {
+                val a = t.artist
+                if (!a.isNullOrBlank()) artistById[t.id] = a
+            }
+            val updatedTracks = base.tracks.map { c ->
+                val a = artistById[c.id]
+                val checked = checkedSnapshot.contains(c.id)
+                when {
+                    a != null && a != c.artist -> c.copy(artist = a, artistChecked = true)
+                    checked && !c.artistChecked -> c.copy(artistChecked = true)
+                    else -> c
+                }
+            }
+            val next = base.copy(tracks = updatedTracks, savedAt = System.currentTimeMillis())
+            saf.saveCache(next)
+            withContext(Dispatchers.Main) {
+                if (generation == tagIndexGeneration) currentCache = next
+            }
         }
     }
 
     private fun resetPlayerQueue() {
         playRequestGeneration += 1
+        playbackEntryGeneration += 1
+        artworkJob?.cancel()
         controller?.stop()
         controller?.clearMediaItems()
         queue.playAll(emptyList())
         shuffle = false
+        consecutivePlaybackFailures = 0
         currentTrack = null
+        currentArtwork = null
         isPlaying = false
         positionMs = 0L
         durationMs = 0L
@@ -481,6 +722,24 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     // ── 보관함 조회·변경 ─────────────────────────────────────────────────
+
+    /** 가수 요약 목록 (이름순). 인덱스가 바뀔 때만 새로 만들고 이후엔 캐시를 돌려준다. */
+    fun artistSummaries(): List<ArtistSummary> {
+        artistSummariesCache?.let { return it }
+        val list = artistNameByKey.entries
+            .map { (key, name) -> ArtistSummary(name = name, trackCount = artistIdsByKey[key]?.size ?: 0) }
+            .sortedWith { a, b -> FolderTree.naturalCompare(a.name, b.name) }
+        artistSummariesCache = list
+        return list
+    }
+
+    /** 해당 가수(대소문자 무시)의 전체 곡을 라이브러리 순서대로 돌려준다. */
+    fun tracksForArtist(artistName: String): List<TrackItem> {
+        val ids = artistIdsByKey[ArtistIndex.key(artistName)] ?: return emptyList()
+        val out = ArrayList<TrackItem>(ids.size)
+        for (id in ids) tracksByIdMap[id]?.let { out.add(it) }
+        return out
+    }
 
     fun favoriteTracks(): List<TrackItem> = tracks.filter { it.id in favorites }
 
@@ -543,51 +802,50 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
 
     // ── 재생 제어 ────────────────────────────────────────────────────────
 
-    private fun toMediaItem(track: TrackItem): MediaItem =
-        MediaItem.Builder()
+    private fun toMediaItem(track: TrackItem, artworkBytes: ByteArray? = null): MediaItem {
+        val metadata = MediaMetadata.Builder()
+            .setTitle(track.title)
+            .setArtist(track.artist ?: track.folderPath)
+            .setAlbumTitle(track.folderPath)
+        if (artworkBytes != null && artworkBytes.isNotEmpty()) {
+            // 알림창·잠금화면·제어센터에 앨범 커버 표시 (MediaSession 이 이 메타데이터를 사용한다)
+            metadata.setArtworkData(artworkBytes, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
+        }
+        return MediaItem.Builder()
             .setMediaId(track.id)
             .setUri(Uri.parse(track.uri))
-            .setMediaMetadata(
-                MediaMetadata.Builder()
-                    .setTitle(track.title)
-                    .setArtist(track.folderPath)
-                    .setAlbumTitle(track.folderPath)
-                    .build()
-            )
+            .setMediaMetadata(metadata.build())
             .build()
-
-    private fun repeatModeFor(mode: RepeatMode): Int = when (mode) {
-        RepeatMode.OFF -> Player.REPEAT_MODE_OFF
-        RepeatMode.ALL -> Player.REPEAT_MODE_ALL
-        RepeatMode.ONE -> Player.REPEAT_MODE_ONE
     }
 
-    /** 큐 순서대로 MediaItem 목록을 만들어 플레이어에 적용한다. (대용량 목록 생성을 백그라운드로 분리) */
-    private fun applyOrderToPlayer(
-        orderIds: List<String>,
-        startIndex: Int,
-        startPositionMs: Long,
-        shouldPlay: Boolean,
-        shuffleState: Boolean,
-        repeat: RepeatMode,
-        snapshotById: Map<String, TrackItem> = tracksById
-    ) {
+    /**
+     * ExoPlayer 에는 **현재 곡 1개만** 넘긴다.
+     * (수십만 곡을 setMediaItems 로 한꺼번에 넘기면 바인더 트랜잭션 과부하·OOM·ANR 이 발생한다.)
+     * 다음 곡 전환은 곡 종료(STATE_ENDED)·수동 다음/이전·오류 스킵 때 직접 계산해 1곡씩 교체한다.
+     * 앨범 커버(embeddedPicture)도 현재 곡 1곡만 Dispatchers.IO 에서 백그라운드로 추출하며,
+     * 화면 썸네일과 알림창/잠금화면 artworkData 에 함께 반영한다.
+     */
+    private fun playCurrentQueueEntry(positionMs: Long = 0L) {
         val c = controller ?: return
-        val gen = ++playRequestGeneration
-        shuffle = shuffleState
-        viewModelScope.launch {
-            val items = withContext(Dispatchers.Default) {
-                orderIds.mapNotNull { id -> snapshotById[id]?.let { toMediaItem(it) } }
-            }
-            if (gen != playRequestGeneration) return@launch
-            if (items.isEmpty()) return@launch
-            c.repeatMode = repeatModeFor(repeat)
-            c.setMediaItems(
-                items,
-                startIndex.coerceIn(0, items.lastIndex),
-                startPositionMs.coerceAtLeast(0L)
+        val id = queue.currentId ?: return
+        val track = tracksByIdMap[id] ?: return
+        playbackEntryGeneration += 1
+        val entryGen = playbackEntryGeneration
+        artworkJob?.cancel()
+        currentArtwork = null
+        artworkJob = viewModelScope.launch {
+            val artwork = withContext(Dispatchers.IO) { saf.readArtwork(track.uri) }
+            if (entryGen != playbackEntryGeneration) return@launch
+            currentArtwork = artwork.bitmap?.asImageBitmap()
+            val controllerNow = controller ?: return@launch
+            // 반복(전체/한곡)은 PlaybackQueue 가 직접 처리하므로 ExoPlayer 자체 반복은 끈다.
+            controllerNow.repeatMode = Player.REPEAT_MODE_OFF
+            controllerNow.setMediaItems(
+                listOf(toMediaItem(track, artwork.bytes)),
+                0,
+                positionMs.coerceAtLeast(0L)
             )
-            if (shouldPlay) c.play() else c.playWhenReady = false
+            controllerNow.play()
         }
     }
 
@@ -598,36 +856,39 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             statusMessage = MSG_PLAYER_CONNECTING
             return
         }
-        val ids = list.map { it.id }
-        val index = queue.playAll(ids)
-        applyOrderToPlayer(
-            orderIds = queue.orderIds,
-            startIndex = index,
-            startPositionMs = 0L,
-            shouldPlay = true,
-            shuffleState = false,
-            repeat = queue.repeatMode
-        )
+        val gen = ++playRequestGeneration
+        consecutivePlaybackFailures = 0
+        viewModelScope.launch {
+            // 수십만 곡이어도 UI 를 막지 않도록 id 목록 생성은 백그라운드에서 (참조 복사는 큐가 O(1)로 보관)
+            val ids = withContext(Dispatchers.Default) {
+                ArrayList<String>(list.size).also { out -> for (t in list) out.add(t.id) }
+            }
+            if (gen != playRequestGeneration) return@launch
+            queue.playAll(ids)
+            shuffle = false
+            playCurrentQueueEntry()
+        }
     }
 
-    /** 주어진 목록을 무작위 순서로 재생한다. (셔플 켬) */
+    /** 주어진 목록을 무작위 순서로 재생한다. (셔플 켬, 게으른 셔플로 O(1) 시작) */
     fun shufflePlay(list: List<TrackItem>) {
         if (list.isEmpty()) return
         if (controller == null) {
             statusMessage = MSG_PLAYER_CONNECTING
             return
         }
-        val ids = list.map { it.id }
-        val index = queue.shufflePlay(ids)
-        if (index < 0) return
-        applyOrderToPlayer(
-            orderIds = queue.orderIds,
-            startIndex = index,
-            startPositionMs = 0L,
-            shouldPlay = true,
-            shuffleState = true,
-            repeat = queue.repeatMode
-        )
+        val gen = ++playRequestGeneration
+        consecutivePlaybackFailures = 0
+        viewModelScope.launch {
+            val ids = withContext(Dispatchers.Default) {
+                ArrayList<String>(list.size).also { out -> for (t in list) out.add(t.id) }
+            }
+            if (gen != playRequestGeneration) return@launch
+            val index = queue.shufflePlay(ids)
+            if (index < 0) return@launch
+            shuffle = true
+            playCurrentQueueEntry()
+        }
     }
 
     /** 목록에서 특정 곡을 눌러 재생한다. 셔플 상태는 유지된다. */
@@ -636,16 +897,21 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             statusMessage = MSG_PLAYER_CONNECTING
             return
         }
-        val ids = (customQueue ?: listOf(track)).map { it.id }
-        val index = queue.playAt(ids, track.id)
-        applyOrderToPlayer(
-            orderIds = queue.orderIds,
-            startIndex = index,
-            startPositionMs = 0L,
-            shouldPlay = true,
-            shuffleState = queue.shuffle,
-            repeat = queue.repeatMode
-        )
+        val source = customQueue ?: listOf(track)
+        val gen = ++playRequestGeneration
+        consecutivePlaybackFailures = 0
+        viewModelScope.launch {
+            val prepared = withContext(Dispatchers.Default) {
+                val ids = ArrayList<String>(source.size).also { out -> for (t in source) out.add(t.id) }
+                var idx = ids.indexOf(track.id)
+                if (idx < 0) idx = 0
+                Pair(ids, idx)
+            }
+            if (gen != playRequestGeneration) return@launch
+            queue.playAtIndex(prepared.first, prepared.second)
+            shuffle = queue.shuffle
+            playCurrentQueueEntry()
+        }
     }
 
     fun togglePlayPause() {
@@ -655,6 +921,10 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             return
         }
         if (c.mediaItemCount == 0) {
+            if (queue.currentId != null) {
+                playCurrentQueueEntry(0L)
+                return
+            }
             val current = currentTrack
             if (current != null) {
                 playTrack(current, tracks)
@@ -667,21 +937,23 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun playNext() {
-        val c = controller ?: return
-        if (c.mediaItemCount == 0) return
+        if (controller == null) return
+        if (queue.currentId == null) return
         val next = queue.nextIndex(autoEnded = false)
         if (next < 0) return
-        c.seekTo(next.coerceIn(0, c.mediaItemCount - 1), 0L)
-        c.play()
+        consecutivePlaybackFailures = 0
+        queue.syncIndex(next)
+        playCurrentQueueEntry()
     }
 
     fun playPrevious() {
         val c = controller ?: return
-        if (c.mediaItemCount == 0) return
-        val prev = queue.previousIndex(c.currentPosition)
+        if (queue.currentId == null) return
+        val prev = queue.previousIndex(c.currentPosition.coerceAtLeast(0L))
         if (prev < 0) return
-        c.seekTo(prev.coerceIn(0, c.mediaItemCount - 1), 0L)
-        c.play()
+        consecutivePlaybackFailures = 0
+        queue.syncIndex(prev)
+        playCurrentQueueEntry()
     }
 
     fun seekTo(targetMs: Long) {
@@ -694,33 +966,56 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun toggleShuffle() {
-        val c = controller
-        if (c == null || c.mediaItemCount == 0) {
-            queue.toggleShuffle()
-            shuffle = queue.shuffle
-            return
-        }
-        val wasPlaying = c.isPlaying
-        val pos = c.currentPosition.coerceAtLeast(0L)
-        val newIndex = queue.toggleShuffle()
-        applyOrderToPlayer(
-            orderIds = queue.orderIds,
-            startIndex = newIndex.coerceAtLeast(0),
-            startPositionMs = pos,
-            shouldPlay = wasPlaying,
-            shuffleState = queue.shuffle,
-            repeat = queue.repeatMode
-        )
+        // 게으른 셔플 O(1): 현재 곡 1개 재생 중인 플레이어는 건드리지 않고 큐 순서만 바꾼다.
+        queue.toggleShuffle()
+        shuffle = queue.shuffle
     }
 
     fun cycleRepeat() {
         val mode = queue.cycleRepeat()
         repeatMode = mode
-        controller?.repeatMode = repeatModeFor(mode)
+        controller?.repeatMode = Player.REPEAT_MODE_OFF
+    }
+
+    /** 곡이 끝났을 때(자동 전환): 한 곡 반복/전체 반복/정지 정책을 큐에서 직접 처리한다. */
+    private fun onTrackEnded() {
+        if (queue.currentId == null) return
+        if (queue.repeatMode == RepeatMode.ONE) {
+            playCurrentQueueEntry(0L)
+            return
+        }
+        val next = queue.nextIndex(autoEnded = true)
+        if (next < 0) return
+        queue.syncIndex(next)
+        playCurrentQueueEntry(0L)
+    }
+
+    /**
+     * 재생 실패한 곡을 건너뛰고 다음 곡을 시도한다.
+     * 모든 곡이 불량이면 무한 루프에 빠지지 않도록 연속 실패 상한에서 멈춘다.
+     */
+    private fun handlePlaybackFailure() {
+        consecutivePlaybackFailures += 1
+        if (consecutivePlaybackFailures >= MAX_CONSECUTIVE_PLAYBACK_FAILURES || queue.size <= 1) {
+            consecutivePlaybackFailures = 0
+            isPlaying = false
+            statusMessage = "재생 실패 · 불량 파일 ${skippedFiles.size}건"
+            return
+        }
+        val next = queue.nextIndex(autoEnded = false)
+        if (next < 0) {
+            consecutivePlaybackFailures = 0
+            isPlaying = false
+            return
+        }
+        queue.syncIndex(next)
+        playCurrentQueueEntry(0L)
     }
 
     override fun onCleared() {
         mountRetryJob?.cancel()
+        tagIndexJob?.cancel()
+        artworkJob?.cancel()
         controller?.removeListener(playerListener)
         controllerFuture?.let { MediaController.releaseFuture(it) }
         controller = null
@@ -731,5 +1026,10 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     companion object {
         private const val KEY_LIBRARY = "ssd_audio_saved_library_v1"
         private const val MSG_PLAYER_CONNECTING = "플레이어 연결 중입니다. 잠시 후 다시 시도해 주세요."
+        private const val TAG_BATCH_SIZE = 20
+        private const val TAG_BATCH_YIELD_MS = 12L
+        private const val TAG_SAVE_INTERVAL = 5_000
+        private const val TAG_SAVE_MAX_MS = 120_000L
+        private const val MAX_CONSECUTIVE_PLAYBACK_FAILURES = 8
     }
 }

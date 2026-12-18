@@ -9,6 +9,7 @@ struct TrackItem: Identifiable, Hashable {
     let ext: String
     var lrcURL: URL?
     var lrcLines: [LrcLine] = []
+    var artist: String? = nil   // 파일명(`가수 - 제목`) 추론 또는 백그라운드 태그 인덱싱으로 채운다
 }
 
 struct FolderNode: Identifiable {
@@ -26,6 +27,25 @@ struct LrcLine: Identifiable, Hashable {
     let text: String
 }
 
+/// 가수 목록·검색에 쓰는 요약 한 줄 (표시 이름 + 곡 수)
+struct ArtistSummary: Identifiable, Hashable {
+    var id: String { Self.key(name) }
+    let name: String
+    let trackCount: Int
+
+    static func key(_ name: String) -> String {
+        name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+}
+
+/// 스캔·태그 인덱싱·재생 중 건너뛴 불량 파일 (상대 경로 + 사유)
+struct SkippedFile: Codable, Hashable, Identifiable {
+    let path: String
+    let reason: String
+
+    var id: String { path + "|" + reason }
+}
+
 struct Playlist: Identifiable, Codable, Equatable {
     var id: String = UUID().uuidString
     var name: String
@@ -41,6 +61,8 @@ struct SavedLibraryData: Codable {
 // MARK: - 로컬 인덱스 캐시 (Application Support JSON)
 // 대용량 라이브러리에서 재실행 시 즉시 목록을 복원하기 위해 가벼운 메타데이터만 저장한다.
 // fileURL / lrcURL 은 저장된 루트 URL과 상대 경로(id, lrcRelPath)로 다시 만든다.
+// artist / artistChecked / skippedFiles 는 나중에 추가된 선택 필드라
+// 기존 캐시 JSON에 키가 없어도 그대로 디코딩된다(nil).
 
 struct CachedTrack: Codable {
     let id: String
@@ -49,13 +71,17 @@ struct CachedTrack: Codable {
     let folderPath: String
     let ext: String
     let lrcRelPath: String?
+    let artist: String?
+    let artistChecked: Bool?
 
-    init(track: TrackItem, rootPath: String) {
+    init(track: TrackItem, rootPath: String, artistChecked: Bool? = nil) {
         self.id = track.id
         self.name = track.name
         self.title = track.title
         self.folderPath = track.folderPath
         self.ext = track.ext
+        self.artist = track.artist
+        self.artistChecked = artistChecked ?? (track.artist != nil ? true : nil)
         if let lrcURL = track.lrcURL {
             let prefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
             if lrcURL.path.hasPrefix(prefix) {
@@ -82,7 +108,8 @@ struct CachedTrack: Codable {
             folderPath: folderPath,
             ext: ext,
             lrcURL: lrcURL,
-            lrcLines: []
+            lrcLines: [],
+            artist: artist
         )
     }
 }
@@ -93,4 +120,5 @@ struct LibraryIndexCache: Codable {
     var rootName: String
     var savedAt: Date
     var tracks: [CachedTrack]
+    var skippedFiles: [SkippedFile]? = nil
 }

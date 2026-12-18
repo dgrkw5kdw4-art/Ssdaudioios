@@ -662,4 +662,342 @@ final class SSDAudioiOSTests: XCTestCase {
         store.deletePlaylist(focus.id)
         XCTAssertEqual(store.playlists.map { $0.id }, [roadTrip.id])
     }
+
+    // MARK: - Artist Inference, Search & Grouping
+
+    func testArtistFilenameInference() {
+        XCTAssertEqual(AudioPlayerStore.inferArtistFromFileName("BTS - Dynamite"), "BTS")
+        XCTAssertEqual(AudioPlayerStore.inferArtistFromFileName("아이유 - 밤편지"), "아이유")
+        XCTAssertEqual(AudioPlayerStore.inferArtistFromFileName("A - B - C"), "A")
+        XCTAssertNil(AudioPlayerStore.inferArtistFromFileName("Track01"))
+        XCTAssertNil(AudioPlayerStore.inferArtistFromFileName("가수-제목"))
+        XCTAssertNil(AudioPlayerStore.inferArtistFromFileName(" - 제목"))
+        XCTAssertNil(AudioPlayerStore.inferArtistFromFileName("가수 - "))
+        XCTAssertNil(AudioPlayerStore.inferArtistFromFileName(""))
+    }
+
+    private func makeArtistTrack(
+        relativePath: String,
+        folderPath: String,
+        rootPath: String,
+        artist: String?
+    ) -> TrackItem {
+        var track = makeTrack(relativePath: relativePath, folderPath: folderPath, rootPath: rootPath)
+        track.artist = artist
+        return track
+    }
+
+    @MainActor
+    func testArtistSearchAndGrouping() {
+        let rootURL = URL(fileURLWithPath: "/tmp/SSDAudioArtistSSD", isDirectory: true)
+        let rootPath = rootURL.path
+        let tracks: [TrackItem] = [
+            makeArtistTrack(relativePath: "K-Pop/a.mp3", folderPath: "K-Pop", rootPath: rootPath, artist: "BTS"),
+            makeArtistTrack(relativePath: "K-Pop/b.mp3", folderPath: "K-Pop", rootPath: rootPath, artist: "bts"),
+            makeArtistTrack(relativePath: "K-Pop/c.mp3", folderPath: "K-Pop", rootPath: rootPath, artist: "아이유"),
+            makeArtistTrack(relativePath: "Jazz/d.mp3", folderPath: "Jazz", rootPath: rootPath, artist: "Miles Davis"),
+            makeArtistTrack(relativePath: "Jazz/e.mp3", folderPath: "Jazz", rootPath: rootPath, artist: nil)
+        ]
+
+        // 1) 통합 검색(searchTracks)이 artist 도 함께 검색한다.
+        let btsResult = AudioPlayerStore.searchTracks(in: tracks, query: "bts", limit: 200)
+        XCTAssertEqual(Set(btsResult.matches.map { $0.id }), Set(["K-Pop/a.mp3", "K-Pop/b.mp3"]))
+        XCTAssertFalse(btsResult.truncated)
+
+        let koreanResult = AudioPlayerStore.searchTracks(in: tracks, query: "아이유", limit: 200)
+        XCTAssertEqual(koreanResult.matches.map { $0.id }, ["K-Pop/c.mp3"])
+
+        let davisResult = AudioPlayerStore.searchTracks(in: tracks, query: "davis", limit: 200)
+        XCTAssertEqual(davisResult.matches.map { $0.id }, ["Jazz/d.mp3"])
+
+        // 2) 가수별 그룹핑(대소문자 무시) 및 집계
+        let grouped = AudioPlayerStore.groupTrackIdsByArtist(tracks)
+        let btsKey = AudioPlayerStore.artistKey("BTS")
+        XCTAssertEqual(grouped.idsByKey[btsKey], ["K-Pop/a.mp3", "K-Pop/b.mp3"])
+        XCTAssertEqual(grouped.namesByKey[btsKey], "BTS")
+        XCTAssertEqual(grouped.idsByKey.count, 3) // BTS, 아이유, Miles Davis (nil 제외)
+
+        let byFolder = AudioPlayerStore.groupTracksByFolder(tracks)
+        let tree = AudioPlayerStore.buildFolderTree(tracksByFolder: byFolder)
+        let store = AudioPlayerStore()
+        store.applyTracks(tracks, byFolder: byFolder, tree: tree)
+
+        let summaries = store.artistSummaries
+        XCTAssertEqual(summaries.count, 3)
+        XCTAssertEqual(summaries.first { $0.name == "BTS" }?.trackCount, 2)
+        XCTAssertEqual(summaries.first { $0.name == "아이유" }?.trackCount, 1)
+        XCTAssertEqual(store.tracks(forArtist: "bts").map { $0.id }, ["K-Pop/a.mp3", "K-Pop/b.mp3"])
+        XCTAssertEqual(store.tracks(forArtist: "miles davis").map { $0.id }, ["Jazz/d.mp3"])
+        XCTAssertTrue(store.tracks(forArtist: "없는 가수").isEmpty)
+
+        // 3) 가수 이름 검색 (대소문자 무시 + limit)
+        XCTAssertEqual(AudioPlayerStore.searchArtists(in: summaries, query: "bt", limit: 10).map { $0.name }, ["BTS"])
+        XCTAssertTrue(AudioPlayerStore.searchArtists(in: summaries, query: "   ", limit: 10).isEmpty)
+        XCTAssertTrue(AudioPlayerStore.searchArtists(in: summaries, query: "b", limit: 0).isEmpty)
+    }
+
+    func testCachedTrackArtistBackwardCompatibility() throws {
+        // artist / artistChecked / skippedFiles 키가 없는 기존 캐시 JSON
+        let legacy = """
+        {
+          "version": 1,
+          "rootPath": "/Volumes/SSD",
+          "rootName": "SSD",
+          "savedAt": 0,
+          "tracks": [
+            {
+              "id": "Pop/Song.mp3",
+              "name": "Song.mp3",
+              "title": "Song",
+              "folderPath": "Pop",
+              "ext": "MP3"
+            }
+          ]
+        }
+        """
+        let decoded = try JSONDecoder().decode(LibraryIndexCache.self, from: Data(legacy.utf8))
+        XCTAssertEqual(decoded.tracks.count, 1)
+        XCTAssertEqual(decoded.tracks[0].id, "Pop/Song.mp3")
+        XCTAssertNil(decoded.tracks[0].artist)
+        XCTAssertNil(decoded.tracks[0].artistChecked)
+        XCTAssertNil(decoded.skippedFiles)
+
+        let restored = decoded.tracks[0].toTrackItem(rootURL: URL(fileURLWithPath: "/Volumes/NewSSD", isDirectory: true))
+        XCTAssertEqual(restored.fileURL.path, "/Volumes/NewSSD/Pop/Song.mp3")
+        XCTAssertNil(restored.artist)
+
+        // artist 가 있는 캐시는 그대로 저장/복원된다.
+        let withArtist = CachedTrack(
+            track: TrackItem(
+                id: "Pop/BTS - Dynamite.mp3",
+                fileURL: URL(fileURLWithPath: "/Volumes/SSD/Pop/BTS - Dynamite.mp3"),
+                name: "BTS - Dynamite.mp3",
+                title: "BTS - Dynamite",
+                folderPath: "Pop",
+                ext: "MP3",
+                lrcURL: nil,
+                lrcLines: [],
+                artist: "BTS"
+            ),
+            rootPath: "/Volumes/SSD"
+        )
+        let cache = LibraryIndexCache(
+            rootPath: "/Volumes/SSD",
+            rootName: "SSD",
+            savedAt: Date(timeIntervalSince1970: 0),
+            tracks: [withArtist],
+            skippedFiles: [SkippedFile(path: "Pop/broken.mp3", reason: "0바이트 파일")]
+        )
+        let data = try JSONEncoder().encode(cache)
+        let roundTrip = try JSONDecoder().decode(LibraryIndexCache.self, from: data)
+        XCTAssertEqual(roundTrip.tracks[0].artist, "BTS")
+        XCTAssertEqual(roundTrip.tracks[0].artistChecked, true)
+        XCTAssertEqual(roundTrip.skippedFiles, [SkippedFile(path: "Pop/broken.mp3", reason: "0바이트 파일")])
+    }
+
+    @MainActor
+    func testArtistTagBatchUpdateAndSkippedRecords() {
+        let rootURL = URL(fileURLWithPath: "/tmp/SSDAudioTagSSD", isDirectory: true)
+        let rootPath = rootURL.path
+        let tracks: [TrackItem] = [
+            makeArtistTrack(relativePath: "Pop/plain1.mp3", folderPath: "Pop", rootPath: rootPath, artist: nil),
+            makeArtistTrack(relativePath: "Pop/plain2.mp3", folderPath: "Pop", rootPath: rootPath, artist: nil),
+            makeArtistTrack(relativePath: "Pop/BTS - Dynamite.mp3", folderPath: "Pop", rootPath: rootPath, artist: "BTS")
+        ]
+        let byFolder = AudioPlayerStore.groupTracksByFolder(tracks)
+        let tree = AudioPlayerStore.buildFolderTree(tracksByFolder: byFolder)
+        let store = AudioPlayerStore()
+        store.applyTracks(tracks, byFolder: byFolder, tree: tree)
+
+        // 백그라운드 태그 인덱싱 배치가 artist 를 채운다.
+        let generation = store.currentTagIndexGeneration
+        store.applyArtistTagBatch(ids: ["Pop/plain1.mp3"], artists: ["IU"], generation: generation)
+        store.applyArtistTagBatch(ids: ["Pop/plain2.mp3"], artists: [nil], generation: generation)
+
+        XCTAssertEqual(store.track(id: "Pop/plain1.mp3")?.artist, "IU")
+        XCTAssertNil(store.track(id: "Pop/plain2.mp3")?.artist)
+        XCTAssertEqual(store.tracks(forArtist: "iu").map { $0.id }, ["Pop/plain1.mp3"])
+        XCTAssertEqual(store.artistSummaries.first { $0.name == "IU" }?.trackCount, 1)
+        // 이미 파일명으로 가수가 있는 곡은 그대로 유지된다.
+        XCTAssertEqual(store.track(id: "Pop/BTS - Dynamite.mp3")?.artist, "BTS")
+
+        // 오래된 세대의 배치는 무시된다.
+        store.applyArtistTagBatch(ids: ["Pop/plain2.mp3"], artists: ["Late"], generation: generation - 1)
+        XCTAssertNil(store.track(id: "Pop/plain2.mp3")?.artist)
+
+        // 불량 파일 기록은 같은 경로면 중복 없이 사유만 갱신한다.
+        store.recordSkipped(path: "Pop/plain1.mp3", reason: "메타데이터 손상")
+        store.recordSkipped(path: "Pop/plain1.mp3", reason: "메타데이터 손상")
+        XCTAssertEqual(store.skippedFiles.count, 1)
+        store.recordSkipped(path: "Pop/plain1.mp3", reason: "재생 실패")
+        XCTAssertEqual(store.skippedFiles.count, 1)
+        XCTAssertEqual(store.skippedFiles.first?.reason, "재생 실패")
+    }
+
+    // MARK: - Folder Search (검색 결과 폴더 섹션)
+
+    func testSearchFoldersFindsArtistFoldersByNameAndPath() {
+        let rootPath = "/tmp/SSDAudioFolderSearchSSD"
+        let tracks: [TrackItem] = [
+            makeArtistTrack(relativePath: "BTS/앨범1/01.mp3", folderPath: "BTS/앨범1", rootPath: rootPath, artist: "BTS"),
+            makeArtistTrack(relativePath: "BTS/앨범2/02.mp3", folderPath: "BTS/앨범2", rootPath: rootPath, artist: "BTS"),
+            makeArtistTrack(relativePath: "Jazz/Ballad/a.mp3", folderPath: "Jazz/Ballad", rootPath: rootPath, artist: "Miles Davis"),
+            makeArtistTrack(relativePath: "Classical/Piano/b.mp3", folderPath: "Classical/Piano", rootPath: rootPath, artist: "Bach")
+        ]
+        let byFolder = AudioPlayerStore.groupTracksByFolder(tracks)
+        let tree = AudioPlayerStore.buildFolderTree(tracksByFolder: byFolder)
+
+        // 가수 이름 폴더와 하위 폴더(경로에 가수명 포함)가 함께 찾아진다.
+        XCTAssertEqual(
+            AudioPlayerStore.searchFolders(in: tree, query: "bts", limit: 50).map { $0.path },
+            ["BTS", "BTS/앨범1", "BTS/앨범2"]
+        )
+
+        // 폴더 '이름' 매칭 (Jazz/Ballad 의 Ballad)
+        XCTAssertEqual(
+            AudioPlayerStore.searchFolders(in: tree, query: "ballad", limit: 50).map { $0.path },
+            ["Jazz/Ballad"]
+        )
+
+        // 폴더 '경로' 매칭 (jazz/b)
+        XCTAssertEqual(
+            AudioPlayerStore.searchFolders(in: tree, query: "jazz/b", limit: 50).map { $0.path },
+            ["Jazz/Ballad"]
+        )
+
+        // 대소문자 무시 + 상한
+        XCTAssertEqual(
+            AudioPlayerStore.searchFolders(in: tree, query: "JAZZ", limit: 1).map { $0.path },
+            ["Jazz"]
+        )
+        XCTAssertEqual(
+            AudioPlayerStore.searchFolders(in: tree, query: "JAZZ", limit: 50).map { $0.path },
+            ["Jazz", "Jazz/Ballad"]
+        )
+
+        XCTAssertTrue(AudioPlayerStore.searchFolders(in: tree, query: "   ", limit: 50).isEmpty)
+        XCTAssertTrue(AudioPlayerStore.searchFolders(in: tree, query: "jazz", limit: 0).isEmpty)
+        XCTAssertTrue(AudioPlayerStore.searchFolders(in: tree, query: "없는폴더", limit: 50).isEmpty)
+    }
+
+    // MARK: - Bad File Scan Skip
+
+    func testScanFolderSkipsBadFilesAndRecordsPaths() throws {
+        let root = try makeTempDirectory(prefix: "ScanBadFiles")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        // 정상 파일과 파일명에서 가수를 추론할 수 있는 파일
+        try writeDummyFile("Pop/good1.mp3", in: root)
+        try writeDummyFile("Pop/BTS - Dynamite.mp3", in: root)
+        try writeTextFile("[00:01.00]hi\n", "Pop/good1.lrc", in: root)
+
+        // 불량 파일: 0바이트 오디오 / 0바이트 LRC
+        let emptyAudio = root.appendingPathComponent("Pop/broken.mp3")
+        try Data().write(to: emptyAudio)
+        let emptyLrc = root.appendingPathComponent("Pop/empty.lrc")
+        try Data().write(to: emptyLrc)
+
+        // 심볼릭 링크(가능한 환경이면 생성)
+        let linkURL = root.appendingPathComponent("Pop/link.mp3")
+        let linkCreated = (try? FileManager.default.createSymbolicLink(
+            atPath: linkURL.path,
+            withDestinationPath: root.appendingPathComponent("Pop/good1.mp3").path
+        )) != nil
+
+        let result = AudioPlayerStore.scanFolderDetailed(rootURL: root, audioExts: supportedAudioExts)
+        guard let scan = result else {
+            XCTFail("scanFolderDetailed returned nil")
+            return
+        }
+
+        // 정상 곡은 모두 로드되고, 불량 파일은 스킵되어 경로·사유가 기록된다.
+        XCTAssertEqual(Set(scan.tracks.map { $0.id }), Set(["Pop/good1.mp3", "Pop/BTS - Dynamite.mp3"]))
+
+        let skippedByPath = Dictionary(uniqueKeysWithValues: scan.skipped.map { ($0.path, $0.reason) })
+        XCTAssertEqual(skippedByPath["Pop/broken.mp3"], "0바이트 파일")
+        XCTAssertEqual(skippedByPath["Pop/empty.lrc"], "0바이트 LRC 파일")
+        if linkCreated {
+            XCTAssertEqual(skippedByPath["Pop/link.mp3"], "심볼릭 링크")
+        }
+        XCTAssertNil(scan.tracks.first { $0.id == "Pop/broken.mp3" })
+
+        // 파일명 `가수 - 제목` 에서 가수를 추론한다.
+        let bts = scan.tracks.first { $0.id == "Pop/BTS - Dynamite.mp3" }
+        XCTAssertEqual(bts?.artist, "BTS")
+        XCTAssertEqual(bts?.title, "BTS - Dynamite")
+        let good = scan.tracks.first { $0.id == "Pop/good1.mp3" }
+        XCTAssertNil(good?.artist)
+        XCTAssertEqual(good?.lrcURL?.lastPathComponent, "good1.lrc")
+
+        // 기존 scanFolder 래퍼도 정상 곡 목록만 돌려준다.
+        let wrapped = AudioPlayerStore.scanFolder(rootURL: root, audioExts: supportedAudioExts)
+        XCTAssertEqual(Set((wrapped ?? []).map { $0.id }), Set(["Pop/good1.mp3", "Pop/BTS - Dynamite.mp3"]))
+    }
+
+    // MARK: - 100k Shuffle/PlayAll Performance (멈춤 방지)
+
+    @MainActor
+    func test100kShufflePlayAndPlayNextPerformance() async {
+        let total = 100_000
+        let rootPath = "/tmp/SSDAudio100kShuffleSSD"
+        var tracks: [TrackItem] = []
+        tracks.reserveCapacity(total)
+        for i in 0..<total {
+            let folder = "장르\(i % 10)/아티스트\(i % 100)"
+            let fileName = "Track\(i).mp3"
+            let id = folder + "/" + fileName
+            tracks.append(TrackItem(
+                id: id,
+                fileURL: URL(fileURLWithPath: rootPath + "/" + id),
+                name: fileName,
+                title: "Track\(i)",
+                folderPath: folder,
+                ext: "MP3",
+                lrcURL: nil,
+                lrcLines: [],
+                artist: "Artist \(i % 100)"
+            ))
+        }
+
+        let store = AudioPlayerStore()
+        let byFolder = AudioPlayerStore.groupTracksByFolder(tracks)
+        let tree = AudioPlayerStore.buildFolderTree(tracksByFolder: byFolder)
+        store.applyTracks(tracks, byFolder: byFolder, tree: tree)
+
+        // 전체 라이브러리 셔플 재생: O(1) 로 즉시 시작 (id 배열 복사·전체 셔플 없음)
+        let shuffleStart = CFAbsoluteTimeGetCurrent()
+        store.shufflePlay(tracks)
+        let shuffleElapsed = CFAbsoluteTimeGetCurrent() - shuffleStart
+
+        XCTAssertTrue(store.shuffle)
+        XCTAssertNotNil(store.currentTrack)
+        let idSet = Set(tracks.map { $0.id })
+        XCTAssertTrue(idSet.contains(store.currentTrack?.id ?? ""))
+
+        // 연속 playNext: 셔플 상태에서도 O(1) 인덱스 접근이어야 한다.
+        let steps = 200
+        var previous = store.currentTrack?.id
+        let nextStart = CFAbsoluteTimeGetCurrent()
+        for _ in 0..<steps {
+            store.playNext()
+            let current = store.currentTrack?.id
+            XCTAssertNotNil(current)
+            XCTAssertTrue(idSet.contains(current ?? ""))
+            XCTAssertNotEqual(current, previous)
+            previous = current
+        }
+        let nextElapsed = CFAbsoluteTimeGetCurrent() - nextStart
+
+        // 전체 재생도 같은 방식으로 O(1) 시작한다.
+        let playAllStart = CFAbsoluteTimeGetCurrent()
+        store.playAll(tracks)
+        let playAllElapsed = CFAbsoluteTimeGetCurrent() - playAllStart
+        XCTAssertFalse(store.shuffle)
+        XCTAssertEqual(store.currentTrack?.id, tracks.first?.id)
+
+        print("[100k-shuffle] shufflePlay=\(shuffleElapsed)s playNext x\(steps)=\(nextElapsed)s playAll=\(playAllElapsed)s")
+        XCTAssertLessThan(shuffleElapsed, 0.2, "shufflePlay too slow: \(shuffleElapsed)s")
+        XCTAssertLessThan(nextElapsed, 2.0, "playNext x\(steps) too slow: \(nextElapsed)s")
+        XCTAssertLessThan(playAllElapsed, 0.2, "playAll too slow: \(playAllElapsed)s")
+    }
 }

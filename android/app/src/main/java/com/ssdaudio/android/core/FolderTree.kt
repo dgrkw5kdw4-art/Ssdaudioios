@@ -63,7 +63,7 @@ object FolderTree {
     }
 
     /**
-     * 제목·폴더 경로·파일 이름에서 검색어를 찾는다. (대소문자 무시)
+     * 제목·아티스트·폴더 경로·파일 이름에서 검색어를 찾는다. (대소문자 무시)
      * 결과는 최대 [limit] 곡으로 제한하고, 잘렸는지 여부를 함께 돌려준다.
      */
     fun searchTracks(
@@ -79,7 +79,8 @@ object FolderTree {
         for (track in tracks) {
             if (track.title.contains(query, ignoreCase = true) ||
                 track.folderPath.contains(query, ignoreCase = true) ||
-                track.name.contains(query, ignoreCase = true)
+                track.name.contains(query, ignoreCase = true) ||
+                track.artist?.contains(query, ignoreCase = true) == true
             ) {
                 if (matches.size >= limit) {
                     truncated = true
@@ -105,6 +106,34 @@ object FolderTree {
             if (found != null) return found
         }
         return null
+    }
+
+    /**
+     * 폴더 이름 또는 폴더 경로에 검색어가 포함된 폴더 노드를 트리 순서대로 찾는다.
+     * (대소문자 무시, 최대 [limit] 개)
+     */
+    fun searchFolders(
+        nodes: List<FolderNode>,
+        rawQuery: String,
+        limit: Int = 50
+    ): List<FolderNode> {
+        val query = rawQuery.trim()
+        if (query.isEmpty() || limit <= 0) return emptyList()
+        val out = ArrayList<FolderNode>(minOf(limit, 16))
+        fun visit(list: List<FolderNode>) {
+            for (node in list) {
+                if (out.size >= limit) return
+                if (node.name.contains(query, ignoreCase = true) ||
+                    node.path.contains(query, ignoreCase = true)
+                ) {
+                    out.add(node)
+                    if (out.size >= limit) return
+                }
+                visit(node.children)
+            }
+        }
+        visit(nodes)
+        return out
     }
 
     /**

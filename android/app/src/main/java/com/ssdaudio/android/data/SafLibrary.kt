@@ -2,6 +2,9 @@ package com.ssdaudio.android.data
 
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.provider.DocumentsContract
 import com.ssdaudio.android.core.CachedTrack
@@ -10,8 +13,21 @@ import com.ssdaudio.android.core.LibraryIndexCache
 import com.ssdaudio.android.core.ScanBuilder
 import com.ssdaudio.android.core.ScannedFile
 import com.ssdaudio.android.core.ScanOutcome
+import com.ssdaudio.android.core.SkippedFile
 import com.ssdaudio.android.core.TrackItem
 import java.io.File
+
+/** 메타데이터 태그 읽기 결과. [failed] 는 파일 손상·접근 오류로 읽기 자체가 실패한 경우 */
+data class TagReadResult(
+    val artist: String?,
+    val failed: Boolean = false
+)
+
+/** 현재 재생 곡 1곡의 앨범 커버. [bytes] 는 알림창/잠금화면(MediaItem artworkData)용, [bitmap] 은 화면 표시용. */
+data class ArtworkData(
+    val bytes: ByteArray?,
+    val bitmap: Bitmap?
+)
 
 /**
  * SAF(Storage Access Framework) 외장 SSD 폴더 접근.
@@ -19,6 +35,7 @@ import java.io.File
  *   다음 실행부터는 DocumentFile/파일 앱을 거치지 않고 자동으로 같은 트리를 연다.
  * - 스캔은 DocumentsContract.buildChildDocumentsUriUsingTree 로 폴더별 자식을 직접 조회해
  *   DocumentFile 래퍼보다 가볍고 빠르게 동작한다.
+ * - 0바이트·접근 불가 파일은 스캔을 중단하지 않고 건너뛰어 [SkippedFile] 로 기록한다.
  */
 class SafLibrary(private val context: Context) {
 
@@ -124,13 +141,65 @@ class SafLibrary(private val context: Context) {
                 lrcUri = cached.lrcDocId?.takeIf { it.isNotEmpty() }?.let {
                     buildDocumentUri(treeUri, it).toString()
                 },
-                lrcLines = emptyList()
+                lrcLines = emptyList(),
+                artist = cached.artist?.takeIf { it.isNotBlank() }
             )
         }
 
     /**
+     * 백그라운드 아티스트 태그 인덱싱용: MediaMetadataRetriever 로 Artist/AlbumArtist 를 읽는다.
+     * 손상된 파일·접근 오류는 예외를 삼키고 [TagReadResult.failed] = true 로 돌려준다.
+     */
+    fun readArtistTag(uriString: String): TagReadResult {
+        if (uriString.isBlank()) return TagReadResult(null, failed = true)
+        val retriever = MediaMetadataRetriever()
+        return try {
+            retriever.setDataSource(context, Uri.parse(uriString))
+            val artist = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST)
+                ?.trim()
+                .orEmpty()
+            if (artist.isNotEmpty()) {
+                TagReadResult(artist, failed = false)
+            } else {
+                val albumArtist = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUMARTIST)
+                    ?.trim()
+                    .orEmpty()
+                TagReadResult(albumArtist.ifEmpty { null }, failed = false)
+            }
+        } catch (e: Exception) {
+            TagReadResult(null, failed = true)
+        } finally {
+            runCatching { retriever.release() }
+        }
+    }
+
+    /**
+     * 현재 재생 중인 곡 1곡의 내장(embedded picture) 앨범 커버를 읽는다. (반드시 백그라운드 스레드에서 호출)
+     * 파일 오류·커버 없음은 모두 null 로 안전하게 처리하고 retriever 는 반드시 release() 한다.
+     */
+    fun readArtwork(uriString: String): ArtworkData {
+        if (uriString.isBlank()) return ArtworkData(null, null)
+        val retriever = MediaMetadataRetriever()
+        return try {
+            retriever.setDataSource(context, Uri.parse(uriString))
+            val bytes = retriever.embeddedPicture?.takeIf { it.isNotEmpty() }
+            val bitmap = bytes?.let { b ->
+                runCatching { BitmapFactory.decodeByteArray(b, 0, b.size) }.getOrNull()
+            }
+            ArtworkData(bytes, bitmap)
+        } catch (e: Exception) {
+            ArtworkData(null, null)
+        } finally {
+            runCatching { retriever.release() }
+        }
+    }
+
+    /**
      * tree URI 아래의 모든 폴더를 순회하며 파일 목록을 모으고, [ScanBuilder] 로 곡·가사 매칭을 만든다.
      * 이 함수는 반드시 백그라운드 스레드에서 호출해야 한다.
+     *
+     * 불량 파일/폴더(0바이트, 접근 불가, 순환 참조 등)를 만나도 전체 스캔을 중단하지 않고
+     * 건너뛴 항목을 [ScanOutcome.skipped] 에 기록한다. 루트 자체를 열 수 없을 때만 null.
      */
     fun scan(
         treeUri: Uri,
@@ -140,6 +209,7 @@ class SafLibrary(private val context: Context) {
     ): ScanOutcome? {
         val rootDocId = runCatching { rootDocumentId(treeUri) }.getOrNull() ?: return null
         val files = ArrayList<ScannedFile>()
+        val skipped = ArrayList<SkippedFile>()
         val visitedDirs = HashSet<String>()
         val stack = ArrayDeque<Pair<String, String>>()
         stack.add(Pair(rootDocId, ""))
@@ -152,16 +222,33 @@ class SafLibrary(private val context: Context) {
             while (stack.isNotEmpty()) {
                 if (isCancelled()) return null
                 val (parentDocId, parentRel) = stack.removeLast()
-                val children = queryChildren(treeUri, parentDocId) ?: return null
-                for ((docId, name, mime) in children) {
+                val isRootDir = parentRel.isEmpty()
+                val children = try {
+                    queryChildren(treeUri, parentDocId)
+                } catch (e: SecurityException) {
+                    if (isRootDir) return null
+                    skipped.add(SkippedFile(parentRel, "파일 접근 불가"))
+                    continue
+                } catch (e: Exception) {
+                    if (isRootDir) return null
+                    skipped.add(SkippedFile(parentRel, "파일 접근 불가"))
+                    continue
+                }
+                if (children == null) {
+                    if (isRootDir) return null
+                    skipped.add(SkippedFile(parentRel, "파일 접근 불가"))
+                    continue
+                }
+                for ((docId, name, mime, size) in children) {
                     if (isCancelled()) return null
                     if (name.startsWith(".")) continue
                     val relPath = if (parentRel.isEmpty()) name else "$parentRel/$name"
                     if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
+                        // 이미 방문한 문서 ID 면 순환 참조/중복 링크로 보고 다시 들어가지 않는다.
                         if (visitedDirs.add(docId)) stack.add(Pair(docId, relPath))
                         continue
                     }
-                    files.add(ScannedFile(docId = docId, relPath = relPath, name = name))
+                    files.add(ScannedFile(docId = docId, relPath = relPath, name = name, size = size))
                     val ext = name.substringAfterLast('.', "").lowercase()
                     if (ext in audioExts) {
                         audioFound++
@@ -181,30 +268,42 @@ class SafLibrary(private val context: Context) {
         if (isCancelled()) return null
         progress(audioFound)
 
-        return ScanBuilder.build(
+        val outcome = ScanBuilder.build(
             files = files,
             audioExts = audioExts,
             uriFor = { docId -> buildDocumentUri(treeUri, docId).toString() }
         )
+        return outcome.copy(skipped = skipped + outcome.skipped)
     }
+
+    private data class ChildEntry(
+        val docId: String,
+        val name: String,
+        val mime: String,
+        val size: Long?
+    )
 
     private fun queryChildren(
         treeUri: Uri,
         parentDocId: String
-    ): List<Triple<String, String, String>>? {
+    ): List<ChildEntry>? {
         val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
         val projection = arrayOf(
             DocumentsContract.Document.COLUMN_DOCUMENT_ID,
             DocumentsContract.Document.COLUMN_DISPLAY_NAME,
-            DocumentsContract.Document.COLUMN_MIME_TYPE
+            DocumentsContract.Document.COLUMN_MIME_TYPE,
+            DocumentsContract.Document.COLUMN_SIZE
         )
-        val out = ArrayList<Triple<String, String, String>>()
+        val out = ArrayList<ChildEntry>()
         context.contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
             while (cursor.moveToNext()) {
                 val docId = cursor.getString(0) ?: continue
                 val name = cursor.getString(1) ?: continue
                 val mime = cursor.getString(2) ?: ""
-                out.add(Triple(docId, name, mime))
+                val size = if (cursor.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE) >= 0 && !cursor.isNull(3)) {
+                    cursor.getLong(3)
+                } else null
+                out.add(ChildEntry(docId, name, mime, size))
             }
         } ?: return null
         return out

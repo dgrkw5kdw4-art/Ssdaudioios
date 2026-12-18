@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 struct ContentView: View {
     @EnvironmentObject private var store: AudioPlayerStore
@@ -6,6 +7,7 @@ struct ContentView: View {
     @State private var showNewPlaylistAlert = false
     @State private var newPlaylistName = ""
     @State private var playlistTargetTrack: TrackItem?
+    @State private var showSkippedFiles = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -20,6 +22,18 @@ struct ContentView: View {
                         .lineLimit(1)
                 }
                 Spacer()
+                if !store.skippedFiles.isEmpty {
+                    Button {
+                        showSkippedFiles = true
+                    } label: {
+                        Label("불량 \(store.skippedFiles.count)", systemImage: "exclamationmark.triangle.fill")
+                            .font(.caption2)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .tint(.orange)
+                    .accessibilityLabel("불량 파일 \(store.skippedFiles.count)건 보기")
+                }
                 if store.isScanning {
                     ProgressView()
                         .controlSize(.small)
@@ -82,6 +96,9 @@ struct ContentView: View {
         .sheet(item: $playlistTargetTrack) { track in
             AddToPlaylistSheet(track: track)
         }
+        .sheet(isPresented: $showSkippedFiles) {
+            SkippedFilesSheet()
+        }
         .alert("새 플레이리스트", isPresented: $showNewPlaylistAlert) {
             TextField("이름 입력", text: $newPlaylistName)
             Button("취소", role: .cancel) { newPlaylistName = "" }
@@ -99,10 +116,14 @@ struct FolderBrowserView: View {
 
     @State private var searchText = ""
     @State private var searchResults: [TrackItem] = []
+    @State private var searchArtistResults: [ArtistSummary] = []
+    @State private var searchFolderResults: [FolderNode] = []
     @State private var searchTruncated = false
     @State private var searchTask: Task<Void, Never>?
 
     private let searchLimit = 200
+    private let artistSearchLimit = 50
+    private let folderSearchLimit = 50
 
     var body: some View {
         NavigationStack {
@@ -118,7 +139,7 @@ struct FolderBrowserView: View {
                     browseSections
                 }
             }
-            .searchable(text: $searchText, placement: .navigationBarDrawer(displayMode: .always), prompt: "곡 제목·폴더 검색")
+            .searchable(text: $searchText, placement: .navigationBarDrawer(displayMode: .always), prompt: "곡 제목·가수·폴더 검색")
             .navigationTitle(store.connectedRootName ?? "폴더 탐색")
             .onChange(of: searchText) { newValue in
                 scheduleSearch(newValue)
@@ -150,7 +171,26 @@ struct FolderBrowserView: View {
             .foregroundColor(.secondary)
 
             if !store.tracks.isEmpty {
-                PlayShuffleButtons(tracks: store.tracks)
+                PlayShuffleButtons(
+                    tracks: store.tracks,
+                    onPlayAll: { store.playAllLibrary() },
+                    onShufflePlay: { store.shufflePlayLibrary() }
+                )
+            }
+        }
+
+        Section("둘러보기") {
+            NavigationLink {
+                ArtistListView(onAddPlaylist: onAddPlaylist)
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "music.mic").foregroundColor(.purple)
+                    Text("가수별로 보기")
+                    Spacer()
+                    Text("\(store.artistSummaries.count)명")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
             }
         }
 
@@ -178,9 +218,38 @@ struct FolderBrowserView: View {
 
     @ViewBuilder
     private var searchSection: some View {
+        if !searchFolderResults.isEmpty {
+            Section("폴더 (\(searchFolderResults.count)개)") {
+                ForEach(searchFolderResults) { node in
+                    FolderNodeRow(node: node, onAddPlaylist: onAddPlaylist)
+                }
+            }
+        }
+
+        if !searchArtistResults.isEmpty {
+            Section("가수 (\(searchArtistResults.count))") {
+                ForEach(searchArtistResults) { artist in
+                    NavigationLink {
+                        ArtistDetailView(artistName: artist.name, onAddPlaylist: onAddPlaylist)
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: "person.fill")
+                                .foregroundColor(.purple)
+                            Text(artist.name)
+                                .lineLimit(1)
+                            Spacer()
+                            Text("\(artist.trackCount)곡")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                }
+            }
+        }
+
         Section {
             if searchResults.isEmpty {
-                Text("'\(searchText)' 검색 결과가 없습니다.")
+                Text("'\(searchText)' 곡 검색 결과가 없습니다.")
                     .font(.footnote)
                     .foregroundColor(.secondary)
                     .padding(.vertical, 12)
@@ -190,7 +259,7 @@ struct FolderBrowserView: View {
                 }
             }
         } header: {
-            Text("검색 결과 (\(searchResults.count)곡)")
+            Text("곡 검색 결과 (\(searchResults.count)곡)")
         } footer: {
             if searchTruncated {
                 Text("상위 \(searchLimit)곡만 표시합니다. 검색어를 더 입력해 결과를 좁혀보세요.")
@@ -203,22 +272,33 @@ struct FolderBrowserView: View {
         let query = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty else {
             searchResults = []
+            searchArtistResults = []
+            searchFolderResults = []
             searchTruncated = false
             return
         }
         let snapshot = store.tracks
+        let artistsSnapshot = store.artistSummaries
+        let foldersSnapshot = store.folderTree
         let limit = searchLimit
+        let artistLimit = artistSearchLimit
+        let folderLimit = folderSearchLimit
         searchTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: 250_000_000)
             guard !Task.isCancelled else { return }
 
-            let outcome = await Task.detached(priority: .userInitiated) { () -> ([TrackItem], Bool) in
-                AudioPlayerStore.searchTracks(in: snapshot, query: query, limit: limit)
+            let outcome = await Task.detached(priority: .userInitiated) { () -> ([TrackItem], Bool, [ArtistSummary], [FolderNode]) in
+                let trackOutcome = AudioPlayerStore.searchTracks(in: snapshot, query: query, limit: limit)
+                let artistOutcome = AudioPlayerStore.searchArtists(in: artistsSnapshot, query: query, limit: artistLimit)
+                let folderOutcome = AudioPlayerStore.searchFolders(in: foldersSnapshot, query: query, limit: folderLimit)
+                return (trackOutcome.matches, trackOutcome.truncated, artistOutcome, folderOutcome)
             }.value
 
             guard !Task.isCancelled else { return }
             searchResults = outcome.0
             searchTruncated = outcome.1
+            searchArtistResults = outcome.2
+            searchFolderResults = outcome.3
         }
     }
 }
@@ -306,6 +386,17 @@ struct TrackRowView: View {
     let track: TrackItem
     let queue: [TrackItem]
     var onAddPlaylist: (TrackItem) -> Void
+    var onMoveUp: (() -> Void)? = nil
+    var onMoveDown: (() -> Void)? = nil
+    var canMoveUp: Bool = true
+    var canMoveDown: Bool = true
+
+    private var trackSubtitle: String {
+        if let artist = track.artist, !artist.isEmpty {
+            return "\(artist) · \(track.ext) · \(track.folderPath)"
+        }
+        return "\(track.ext) · \(track.folderPath)"
+    }
 
     var body: some View {
         let isCurrent = store.currentTrack?.id == track.id
@@ -328,7 +419,7 @@ struct TrackRowView: View {
                             .cornerRadius(4)
                     }
                 }
-                Text("\(track.ext) · \(track.folderPath)")
+                Text(trackSubtitle)
                     .font(.caption2)
                     .foregroundColor(.secondary)
                     .lineLimit(1)
@@ -342,6 +433,26 @@ struct TrackRowView: View {
             }
             .buttonStyle(.borderless)
 
+            if let onMoveUp {
+                Button(action: onMoveUp) {
+                    Image(systemName: "chevron.up")
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 3)
+                }
+                .buttonStyle(.borderless)
+                .disabled(!canMoveUp)
+                .accessibilityLabel("위로 이동")
+            }
+            if let onMoveDown {
+                Button(action: onMoveDown) {
+                    Image(systemName: "chevron.down")
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 3)
+                }
+                .buttonStyle(.borderless)
+                .disabled(!canMoveDown)
+                .accessibilityLabel("아래로 이동")
+            }
             Button {
                 onAddPlaylist(track)
             } label: {
@@ -364,6 +475,23 @@ struct LyricsView: View {
         NavigationStack {
             VStack(spacing: 0) {
                 if let track = store.currentTrack {
+                    // 가사 상단 작은 헤더: 앨범 커버 썸네일 + 곡 정보
+                    HStack(spacing: 10) {
+                        ArtworkThumbnail(image: store.currentArtwork, size: 44)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(track.title)
+                                .font(.subheadline.weight(.semibold))
+                                .lineLimit(1)
+                            Text(track.artist ?? track.folderPath)
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                                .lineLimit(1)
+                        }
+                        Spacer()
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.top, 8)
+
                     HStack {
                         Button("-0.5s") { store.nudgeLrcOffset(delta: -0.5) }
                             .buttonStyle(.bordered).controlSize(.small)
@@ -477,11 +605,13 @@ struct LibraryView: View {
 struct PlayShuffleButtons: View {
     @EnvironmentObject private var store: AudioPlayerStore
     let tracks: [TrackItem]
+    var onPlayAll: (() -> Void)? = nil
+    var onShufflePlay: (() -> Void)? = nil
 
     var body: some View {
         HStack(spacing: 10) {
             Button {
-                store.playAll(tracks)
+                if let onPlayAll { onPlayAll() } else { store.playAll(tracks) }
             } label: {
                 Label("전체 재생", systemImage: "play.fill")
                     .frame(maxWidth: .infinity)
@@ -490,7 +620,7 @@ struct PlayShuffleButtons: View {
             .disabled(tracks.isEmpty)
 
             Button {
-                store.shufflePlay(tracks)
+                if let onShufflePlay { onShufflePlay() } else { store.shufflePlay(tracks) }
             } label: {
                 Label("셔플 재생", systemImage: "shuffle")
                     .frame(maxWidth: .infinity)
@@ -510,6 +640,7 @@ struct PlaylistDetailView: View {
 
     @State private var showRenameAlert = false
     @State private var renameText = ""
+    @State private var dropTargetId: String?
 
     private var playlist: Playlist? {
         store.playlists.first { $0.id == playlistId }
@@ -522,21 +653,24 @@ struct PlaylistDetailView: View {
                 PlayShuffleButtons(tracks: tracks)
             }
 
-            Section("곡 (\(tracks.count))") {
+            Section {
                 if tracks.isEmpty {
                     Text("곡 오른쪽 + 버튼으로 이 플레이리스트에 곡을 담아 보세요.")
                         .font(.footnote)
                         .foregroundColor(.secondary)
                 } else {
                     ForEach(tracks) { track in
-                        TrackRowView(track: track, queue: tracks, onAddPlaylist: onAddPlaylist)
+                        playlistTrackRow(track: track, tracks: tracks)
                     }
                     .onDelete { offsets in
                         store.removeTrack(atOffsets: offsets, inPlaylist: playlistId)
                     }
-                    .onMove { source, destination in
-                        store.moveTrack(fromOffsets: source, toOffset: destination, inPlaylist: playlistId)
-                    }
+                }
+            } header: {
+                Text("곡 (\(tracks.count))")
+            } footer: {
+                if tracks.count > 1 {
+                    Text("≡ 핸들을 길게 눌러 끌거나 ▲ ▼ 버튼으로 순서를 바로 바꿀 수 있습니다.")
                 }
             }
         }
@@ -551,8 +685,6 @@ struct PlaylistDetailView: View {
                     Image(systemName: "pencil")
                 }
                 .accessibilityLabel("플레이리스트 이름 변경")
-
-                EditButton()
             }
         }
         .alert("플레이리스트 이름 변경", isPresented: $showRenameAlert) {
@@ -562,6 +694,66 @@ struct PlaylistDetailView: View {
                 store.renamePlaylist(playlistId, to: renameText)
             }
         }
+    }
+
+    @ViewBuilder
+    private func playlistTrackRow(track: TrackItem, tracks: [TrackItem]) -> some View {
+        let index = tracks.firstIndex(where: { $0.id == track.id }) ?? 0
+        let isDropTarget = dropTargetId == track.id
+        HStack(spacing: 2) {
+            // 편집 모드 없이 터치한 ≡ 핸들을 끌어 바로 순서를 바꿀 수 있다.
+            Image(systemName: "line.3.horizontal")
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundColor(.secondary)
+                .frame(width: 32, height: 44)
+                .contentShape(Rectangle())
+                .draggable(track.id) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "music.note")
+                        Text(track.title)
+                            .font(.subheadline)
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .background(Color(.secondarySystemBackground))
+                    .cornerRadius(8)
+                }
+                .accessibilityLabel("드래그해서 순서 변경")
+
+            TrackRowView(
+                track: track,
+                queue: tracks,
+                onAddPlaylist: onAddPlaylist,
+                onMoveUp: tracks.count > 1 ? { movePlaylistTrack(from: index, to: index - 1) } : nil,
+                onMoveDown: tracks.count > 1 ? { movePlaylistTrack(from: index, to: index + 1) } : nil,
+                canMoveUp: index > 0,
+                canMoveDown: index < tracks.count - 1
+            )
+        }
+        .background(isDropTarget ? Color.indigo.opacity(0.15) : Color.clear)
+        .dropDestination(for: String.self) { items, _ in
+            guard let draggedId = items.first,
+                  let from = tracks.firstIndex(where: { $0.id == draggedId }),
+                  let to = tracks.firstIndex(where: { $0.id == track.id }),
+                  from != to else { return false }
+            movePlaylistTrack(from: from, to: to)
+            dropTargetId = nil
+            return true
+        } isTargeted: { targeted in
+            if targeted {
+                dropTargetId = track.id
+            } else if dropTargetId == track.id {
+                dropTargetId = nil
+            }
+        }
+    }
+
+    /// 드래그/버튼으로 바뀐 위치를 store.moveTrack(SwiftUI onMove 규약)으로 반영한다.
+    private func movePlaylistTrack(from: Int, to: Int) {
+        guard from != to else { return }
+        let destination = from < to ? to + 1 : to
+        store.moveTrack(fromOffsets: IndexSet(integer: from), toOffset: destination, inPlaylist: playlistId)
     }
 }
 
@@ -635,6 +827,14 @@ struct AddToPlaylistSheet: View {
 struct MiniPlayerBar: View {
     @EnvironmentObject private var store: AudioPlayerStore
 
+    private var miniPlayerSubtitle: String {
+        if let track = store.currentTrack {
+            if let artist = track.artist, !artist.isEmpty { return artist }
+            return track.folderPath
+        }
+        return "SSD Audio"
+    }
+
     var body: some View {
         VStack(spacing: 6) {
             Slider(
@@ -647,11 +847,13 @@ struct MiniPlayerBar: View {
             .tint(.indigo)
 
             HStack {
+                ArtworkThumbnail(image: store.currentArtwork, size: 44)
+                    .padding(.trailing, 6)
                 VStack(alignment: .leading, spacing: 1) {
                     Text(store.currentTrack?.title ?? "재생 중인 곡 없음")
                         .font(.subheadline.weight(.medium))
                         .lineLimit(1)
-                    Text(store.currentTrack?.folderPath ?? "SSD Audio")
+                    Text(miniPlayerSubtitle)
                         .font(.caption2)
                         .foregroundColor(.secondary)
                         .lineLimit(1)
@@ -683,5 +885,177 @@ struct MiniPlayerBar: View {
         .padding(.horizontal)
         .padding(.bottom, 8)
         .background(Color(.secondarySystemBackground).opacity(0.95))
+    }
+}
+
+// MARK: - 가수(아티스트) 모아보기
+
+struct ArtistListView: View {
+    @EnvironmentObject private var store: AudioPlayerStore
+    var onAddPlaylist: (TrackItem) -> Void
+
+    @State private var filterText = ""
+
+    private var filteredArtists: [ArtistSummary] {
+        let query = filterText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let all = store.artistSummaries
+        guard !query.isEmpty else { return all }
+        return all.filter { $0.name.localizedStandardContains(query) }
+    }
+
+    var body: some View {
+        let artists = filteredArtists
+        List {
+            if artists.isEmpty {
+                Text("가수 정보가 없습니다. 파일명이 '가수 - 제목' 형태이거나 메타데이터 태그에 가수가 있으면 여기에 표시됩니다.")
+                    .font(.footnote)
+                    .foregroundColor(.secondary)
+                    .padding(.vertical, 12)
+            } else {
+                ForEach(artists) { artist in
+                    NavigationLink {
+                        ArtistDetailView(artistName: artist.name, onAddPlaylist: onAddPlaylist)
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: "person.fill").foregroundColor(.purple)
+                            Text(artist.name).lineLimit(1)
+                            Spacer()
+                            Text("\(artist.trackCount)곡")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                }
+            }
+        }
+        .searchable(text: $filterText, placement: .navigationBarDrawer(displayMode: .automatic), prompt: "가수 검색")
+        .navigationTitle("가수 (\(store.artistSummaries.count)명)")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+struct ArtistDetailView: View {
+    @EnvironmentObject private var store: AudioPlayerStore
+    let artistName: String
+    var onAddPlaylist: (TrackItem) -> Void
+
+    var body: some View {
+        let tracks = store.tracks(forArtist: artistName)
+        List {
+            Section {
+                HStack {
+                    Label("\(tracks.count)곡", systemImage: "music.note.list")
+                    Spacer()
+                    Text("가수").font(.caption).foregroundColor(.secondary)
+                }
+                .font(.caption)
+                .foregroundColor(.secondary)
+
+                if !tracks.isEmpty {
+                    PlayShuffleButtons(tracks: tracks)
+                }
+            }
+
+            Section("곡 (\(tracks.count))") {
+                if tracks.isEmpty {
+                    Text("이 가수의 곡이 없습니다.")
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
+                        .padding(.vertical, 8)
+                } else {
+                    ForEach(tracks) { track in
+                        TrackRowView(track: track, queue: tracks, onAddPlaylist: onAddPlaylist)
+                    }
+                }
+            }
+        }
+        .navigationTitle(artistName)
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+// MARK: - 불량 파일 경로 목록
+
+struct SkippedFilesSheet: View {
+    @EnvironmentObject private var store: AudioPlayerStore
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if store.skippedFiles.isEmpty {
+                    Text("불량 파일이 없습니다.")
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
+                } else {
+                    Section {
+                        Button {
+                            copyToPasteboard(allPathsText)
+                        } label: {
+                            Label("전체 경로 복사", systemImage: "doc.on.doc")
+                        }
+                    }
+                    Section("불량 파일 \(store.skippedFiles.count)건") {
+                        ForEach(store.skippedFiles) { file in
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(file.path)
+                                    .font(.footnote.monospaced())
+                                    .textSelection(.enabled)
+                                Text(file.reason)
+                                    .font(.caption2)
+                                    .foregroundColor(.orange)
+                            }
+                            .contextMenu {
+                                Button("경로 복사") { copyToPasteboard(file.path) }
+                            }
+                            .swipeActions {
+                                Button("복사") { copyToPasteboard(file.path) }
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("불량 파일")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("닫기") { dismiss() }
+                }
+            }
+        }
+    }
+
+    private var allPathsText: String {
+        store.skippedFiles.map { "\($0.path) — \($0.reason)" }.joined(separator: "\n")
+    }
+
+    private func copyToPasteboard(_ text: String) {
+        UIPasteboard.general.string = text
+    }
+}
+
+// MARK: - 앨범 커버 썸네일
+
+struct ArtworkThumbnail: View {
+    let image: UIImage?
+    var size: CGFloat = 44
+
+    var body: some View {
+        Group {
+            if let image {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFill()
+            } else {
+                Image(systemName: "music.note")
+                    .font(.system(size: size * 0.42))
+                    .foregroundColor(.secondary)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Color(.tertiarySystemFill))
+            }
+        }
+        .frame(width: size, height: size)
+        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .accessibilityLabel("앨범 커버")
     }
 }

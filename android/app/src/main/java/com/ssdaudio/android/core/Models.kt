@@ -11,6 +11,8 @@ const val SSD_ROOT_FOLDER_PATH = "루트"
  * - [id]: SSD 루트 기준 상대 경로 (캐시·즐겨찾기·플레이리스트 매칭 키)
  * - [uri]: SAF document URI 문자열 (content://...)
  * - [lrcUri]: 같은 폴더/파일명으로 매칭된 .lrc 문서 URI 문자열
+ * - [artist]: 가수명. 스캔 시 파일명(`가수 - 제목.ext`)에서 추론하거나,
+ *   백그라운드 태그 인덱싱이 메타데이터(Artist/AlbumArtist)에서 채운다. 모르면 null.
  */
 data class TrackItem(
     val id: String,
@@ -20,7 +22,8 @@ data class TrackItem(
     val folderPath: String,
     val ext: String,
     val lrcUri: String? = null,
-    val lrcLines: List<LrcLine> = emptyList()
+    val lrcLines: List<LrcLine> = emptyList(),
+    val artist: String? = null
 )
 
 /** 폴더 트리 노드. [trackCount] 는 하위 폴더 포함 총 곡 수, [directTrackCount] 는 이 폴더 직속 곡 수 */
@@ -37,6 +40,13 @@ data class FolderNode(
 data class LrcLine(
     val time: Double,
     val text: String
+)
+
+/** 스캔·태그 인덱싱·재생 중 건너뛴 불량 파일 (상대 경로 + 사유) */
+@Serializable
+data class SkippedFile(
+    val path: String,
+    val reason: String
 )
 
 @Serializable
@@ -57,6 +67,9 @@ data class SavedLibraryData(
 /**
  * 로컬 인덱스 캐시(library_index_v1.json)에 저장되는 가벼운 곡 메타데이터.
  * SAF 문서는 상대 경로만으로 다시 열 수 없으므로 [docId] / [lrcDocId] 도 함께 저장한다.
+ * - [artist]: 태그/파일명에서 얻은 가수명 (기존 캐시 JSON에는 없을 수 있으므로 기본값 null)
+ * - [artistChecked]: 태그 인덱싱을 이미 시도했는지 여부. 태그가 없는 곡을 다음 실행에서
+ *   다시 열지 않도록 기록한다. (기존 캐시에는 없을 수 있으므로 기본값 false)
  */
 @Serializable
 data class CachedTrack(
@@ -67,7 +80,9 @@ data class CachedTrack(
     val folderPath: String,
     val ext: String,
     val lrcRelPath: String? = null,
-    val lrcDocId: String? = null
+    val lrcDocId: String? = null,
+    val artist: String? = null,
+    val artistChecked: Boolean = false
 )
 
 @Serializable
@@ -77,5 +92,6 @@ data class LibraryIndexCache(
     val rootDocId: String = "",
     val rootName: String,
     val savedAt: Long,
-    val tracks: List<CachedTrack>
+    val tracks: List<CachedTrack>,
+    val skippedFiles: List<SkippedFile> = emptyList()
 )

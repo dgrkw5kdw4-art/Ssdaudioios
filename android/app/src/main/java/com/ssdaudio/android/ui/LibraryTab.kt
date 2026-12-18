@@ -2,6 +2,7 @@ package com.ssdaudio.android.ui
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -29,12 +30,19 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -253,6 +261,16 @@ private fun PlaylistDetailScreen(
     var renameText by remember { mutableStateOf("") }
 
     val tracks = remember(playlist.trackIds, vm.libraryVersion) { vm.tracksForIds(playlist.trackIds) }
+    val latestTracks by rememberUpdatedState(tracks)
+
+    // 별도 편집 모드 없이 터치한 ≡ 핸들을 위아래로 끌어 바로 순서를 바꾼다.
+    var draggedId by remember { mutableStateOf<String?>(null) }
+    var dragOffsetY by remember { mutableFloatStateOf(0f) }
+    var rowHeightPx by remember { mutableFloatStateOf(64f) }
+    val density = LocalDensity.current
+    LaunchedEffect(Unit) {
+        rowHeightPx = with(density) { 64.dp.toPx() }
+    }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -294,6 +312,16 @@ private fun PlaylistDetailScreen(
         item(key = "playlist-tracks-header") {
             SectionHeader("곡 (${tracks.size})")
         }
+        if (tracks.size > 1) {
+            item(key = "playlist-reorder-hint") {
+                Text(
+                    "≡ 핸들을 끌거나 ▲ ▼ 버튼으로 순서를 바로 바꿀 수 있습니다.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp)
+                )
+            }
+        }
         if (tracks.isEmpty()) {
             item(key = "playlist-tracks-empty") {
                 Text(
@@ -305,19 +333,65 @@ private fun PlaylistDetailScreen(
             }
         } else {
             itemsIndexed(items = tracks, key = { _, track -> track.id }) { index, track ->
-                TrackRow(
-                    track = track,
-                    isCurrent = vm.currentTrack?.id == track.id,
-                    isFavorite = vm.favorites.contains(track.id),
-                    onClick = { vm.playTrack(track, tracks) },
-                    onToggleFavorite = { vm.toggleFavorite(track.id) },
-                    onAddToPlaylist = null,
-                    onMoveUp = { vm.movePlaylistTrack(playlist.id, index, index - 1) },
-                    onMoveDown = { vm.movePlaylistTrack(playlist.id, index, index + 1) },
-                    onRemove = { vm.removeTrackFromPlaylist(playlist.id, index) },
-                    canMoveUp = index > 0,
-                    canMoveDown = index < tracks.lastIndex
-                )
+                val isDragging = draggedId == track.id
+                val dragHandleModifier = Modifier
+                    .zIndex(if (isDragging) 1f else 0f)
+                    .pointerInput(track.id, playlist.id) {
+                        detectDragGestures(
+                            onDragStart = {
+                                draggedId = track.id
+                                dragOffsetY = 0f
+                            },
+                            onDragEnd = {
+                                draggedId = null
+                                dragOffsetY = 0f
+                            },
+                            onDragCancel = {
+                                draggedId = null
+                                dragOffsetY = 0f
+                            },
+                            onDrag = { change, dragAmount ->
+                                change.consume()
+                                val id = draggedId ?: return@detectDragGestures
+                                val list = latestTracks
+                                val current = list.indexOfFirst { it.id == id }
+                                if (current < 0) return@detectDragGestures
+                                dragOffsetY += dragAmount.y
+                                val threshold = rowHeightPx * 0.5f
+                                if (dragOffsetY > threshold && current < list.lastIndex) {
+                                    vm.movePlaylistTrack(playlist.id, current, current + 1)
+                                    dragOffsetY -= rowHeightPx
+                                } else if (dragOffsetY < -threshold && current > 0) {
+                                    vm.movePlaylistTrack(playlist.id, current, current - 1)
+                                    dragOffsetY += rowHeightPx
+                                }
+                            }
+                        )
+                    }
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .onGloballyPositioned { coords ->
+                            val h = coords.size.height.toFloat()
+                            if (h > 0f) rowHeightPx = h
+                        }
+                        .graphicsLayer { translationY = if (isDragging) dragOffsetY else 0f }
+                ) {
+                    TrackRow(
+                        track = track,
+                        isCurrent = vm.currentTrack?.id == track.id,
+                        isFavorite = vm.favorites.contains(track.id),
+                        onClick = { vm.playTrack(track, tracks) },
+                        onToggleFavorite = { vm.toggleFavorite(track.id) },
+                        onAddToPlaylist = null,
+                        onMoveUp = { vm.movePlaylistTrack(playlist.id, index, index - 1) },
+                        onMoveDown = { vm.movePlaylistTrack(playlist.id, index, index + 1) },
+                        onRemove = { vm.removeTrackFromPlaylist(playlist.id, index) },
+                        canMoveUp = index > 0,
+                        canMoveDown = index < tracks.lastIndex,
+                        dragHandleModifier = dragHandleModifier
+                    )
+                }
             }
         }
     }

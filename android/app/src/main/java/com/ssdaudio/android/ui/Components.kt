@@ -15,6 +15,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.DragHandle
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.Folder
@@ -108,7 +109,9 @@ fun TrackRow(
     onMoveDown: (() -> Unit)? = null,
     onRemove: (() -> Unit)? = null,
     canMoveUp: Boolean = true,
-    canMoveDown: Boolean = true
+    canMoveDown: Boolean = true,
+    /** 플레이리스트 순서 변경용 ≡ 드래그 핸들에 붙일 modifier (null 이면 핸들 미표시) */
+    dragHandleModifier: Modifier? = null
 ) {
     Row(
         modifier = Modifier
@@ -134,11 +137,23 @@ fun TrackRow(
                 }
             }
             Text(
-                text = "${track.ext} · ${track.folderPath}",
+                text = if (!track.artist.isNullOrBlank()) {
+                    "${track.artist} · ${track.ext} · ${track.folderPath}"
+                } else {
+                    "${track.ext} · ${track.folderPath}"
+                },
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
+            )
+        }
+        if (dragHandleModifier != null) {
+            Icon(
+                imageVector = Icons.Filled.DragHandle,
+                contentDescription = "드래그해서 순서 변경",
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = dragHandleModifier.size(32.dp)
             )
         }
         IconButton(onClick = onToggleFavorite, modifier = Modifier.size(32.dp)) {

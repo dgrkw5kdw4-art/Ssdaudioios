@@ -5,33 +5,42 @@ import android.content.pm.PackageManager
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Tab
 import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -43,7 +52,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -80,6 +91,7 @@ fun AppRoot(vm: PlayerViewModel) {
 
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
     var playlistTargetTrack by remember { mutableStateOf<TrackItem?>(null) }
+    var showSkippedFiles by remember { mutableStateOf(false) }
 
     val tabs = remember {
         listOf(
@@ -94,7 +106,8 @@ fun AppRoot(vm: PlayerViewModel) {
         topBar = {
             TopStatusBar(
                 vm = vm,
-                onConnectFolder = { folderPicker.launch(null) }
+                onConnectFolder = { folderPicker.launch(null) },
+                onShowSkippedFiles = { showSkippedFiles = true }
             )
         },
         bottomBar = { MiniPlayerBar(vm) }
@@ -140,10 +153,18 @@ fun AppRoot(vm: PlayerViewModel) {
             onDismiss = { playlistTargetTrack = null }
         )
     }
+
+    if (showSkippedFiles) {
+        SkippedFilesSheet(vm = vm, onDismiss = { showSkippedFiles = false })
+    }
 }
 
 @Composable
-private fun TopStatusBar(vm: PlayerViewModel, onConnectFolder: () -> Unit) {
+private fun TopStatusBar(
+    vm: PlayerViewModel,
+    onConnectFolder: () -> Unit,
+    onShowSkippedFiles: () -> Unit
+) {
     Surface(color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f)) {
         Row(
             modifier = Modifier
@@ -174,6 +195,26 @@ private fun TopStatusBar(vm: PlayerViewModel, onConnectFolder: () -> Unit) {
                 )
                 Spacer(Modifier.width(4.dp))
             }
+            if (vm.skippedFiles.isNotEmpty()) {
+                TextButton(
+                    onClick = onShowSkippedFiles,
+                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                    modifier = Modifier.height(34.dp)
+                ) {
+                    Icon(
+                        Icons.Filled.Warning,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.size(15.dp)
+                    )
+                    Spacer(Modifier.width(2.dp))
+                    Text(
+                        "불량 ${vm.skippedFiles.size}",
+                        color = MaterialTheme.colorScheme.error,
+                        fontSize = 12.sp
+                    )
+                }
+            }
             IconButton(
                 onClick = { vm.reconnectSSD() },
                 enabled = !vm.isScanning,
@@ -194,12 +235,77 @@ private fun TopStatusBar(vm: PlayerViewModel, onConnectFolder: () -> Unit) {
             Button(
                 onClick = onConnectFolder,
                 modifier = Modifier.height(34.dp),
-                contentPadding = androidx.compose.foundation.layout.PaddingValues(
+                contentPadding = PaddingValues(
                     horizontal = 10.dp,
                     vertical = 0.dp
                 )
             ) {
                 Text("폴더 연결", fontSize = 12.sp)
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun SkippedFilesSheet(vm: PlayerViewModel, onDismiss: () -> Unit) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val clipboard = LocalClipboardManager.current
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = 560.dp)
+                .padding(horizontal = 16.dp)
+                .padding(bottom = 28.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    "불량 파일 ${vm.skippedFiles.size}건",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.weight(1f)
+                )
+                TextButton(onClick = {
+                    val text = vm.skippedFiles.joinToString("\n") { "${it.path} — ${it.reason}" }
+                    clipboard.setText(AnnotatedString(text))
+                }) {
+                    Text("전체 경로 복사")
+                }
+            }
+            Text(
+                "항목을 누르면 상대 경로가 복사됩니다.",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(Modifier.height(8.dp))
+            LazyColumn(Modifier.fillMaxWidth()) {
+                items(vm.skippedFiles, key = { it.path }) { file ->
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { clipboard.setText(AnnotatedString(file.path)) }
+                            .padding(vertical = 6.dp)
+                    ) {
+                        Text(
+                            file.path,
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.Medium
+                        )
+                        Text(
+                            file.reason,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
+                }
             }
         }
     }

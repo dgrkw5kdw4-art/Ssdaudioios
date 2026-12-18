@@ -12,10 +12,13 @@ Kotlin + Jetpack Compose + Material 3 + Media3(ExoPlayer) 기반이며 `minSdk =
   자동 전체 스캔은 하지 않으므로 2TB·수십만 곡 환경에서도 연결 직후 UI 가 멈추지 않습니다. (`SSD 이름 연결됨 · N곡 (캐시)`)
 - **전체 스캔은 다음 경우에만 실행**: ① 캐시가 없을 때 ② `폴더 연결`로 새 폴더를 골랐을 때 ③ 상단 `재스캔` 버튼을 눌렀을 때
 - **연결 실패 시 1회 자동 재시도**: 앱 시작 시 SSD 가 아직 마운트되지 않아 루트에 접근하지 못하면 2초 뒤 한 번만 다시 시도합니다.
+- **대용량 셔플/전체 재생 멈춤 방지**: ExoPlayer(MediaController)에는 **현재 곡 1개만** `setMediaItems` 로 넘기고, 다음 곡 전환은 `STATE_ENDED`·수동 다음/이전·오류 스킵 때 직접 계산해 1곡씩 교체합니다. `PlaybackQueue` 는 목록을 복사하지 않고 참조만 보관하며 게으른 Fisher–Yates 순열로 셔플을 O(1) 에 시작합니다(10만 곡: 셔플 시작 <1ms, `playNext` 1,000회 ~1.6ms). 재생 오류(`onPlayerError`)가 나면 경로·사유를 기록하고 다음 곡으로 자동 스킵하며 연속 실패 8곡에서 멈춥니다.
 - 스캔은 `DocumentsContract.buildChildDocumentsUriUsingTree` 로 폴더별 자식을 직접 조회하는 빠른 백그라운드 스캔입니다.
   - 지원 오디오: `mp3`, `m4a`, `wav`, `flac`, `aac`, `ogg`, `opus` (ExoPlayer 기본 디코더 기준)
   - 같은 폴더의 동일 파일명 `.lrc` 우선 매칭, 없으면 다른 폴더의 동일 base 이름 `.lrc` 로 폴백
   - 스캔 중 0.5초 간격으로 `N곡 발견` 진행 표시, 숨김 파일 제외
+  - **불량 파일 스킵**: 0바이트(빈) 파일·접근 불가(권한 오류)·순환 참조 폴더가 나와도 스캔을 중단하지 않고 건너뛰며 `(상대 경로, 사유)`를 `skippedFiles` 에 기록합니다. 상태 메시지에 `· 불량 N건 스킵` 이 표시되고 상단 `불량 N` 배지를 누르면 경로·사유 목록 시트가 열립니다(항목/전체 경로 복사 지원).
+  - **가수(아티스트) 인덱스**: 파일명 `가수 - 제목.ext` 이면 가수를 1차 추론하고, 가수가 없는 곡만 백그라운드 저우선순위로 `MediaMetadataRetriever`(Artist/AlbumArtist) 태그를 배치 단위로 읽어 `artist` 를 채우고 주기적으로 `library_index_v1.json` 캐시에 저장합니다(기존 캐시 JSON과 하위 호환).
 
 ### 2. 백그라운드 재생 & 잠금화면 컨트롤
 - `androidx.media3:media3-exoplayer` + `media3-session` (`MediaSessionService` / `PlaybackService`) 사용
@@ -23,21 +26,23 @@ Kotlin + Jetpack Compose + Material 3 + Media3(ExoPlayer) 기반이며 `minSdk =
 - 오디오 포커스 처리, 헤드폰 연결 해제 시 자동 일시정지(`setHandleAudioBecomingNoisy`), 재생 중 절전 방지(`WAKE_MODE_LOCAL`) 포함
 
 ### 3. 3개 탭 UI + 미니 플레이어 (Jetpack Compose, 다크 테마)
-- **상단 바**: `SSD Audio` 제목, 상태 메시지, `재연결`, `재스캔`, `폴더 연결` 버튼
+- **상단 바**: `SSD Audio` 제목, 상태 메시지, `불량 N` 배지(불량 파일 있을 때), `재연결`, `재스캔`, `폴더 연결` 버튼
 - **폴더 탭**
-  - 디바운스(250ms) 백그라운드 검색, 제목·폴더 경로·파일 이름 검색, 상위 200곡 제한 및 안내 문구
+  - 디바운스(250ms) 백그라운드 검색: 제목·**가수**·폴더 경로·파일 이름 검색(상위 200곡) + **폴더 (N개)** 섹션(폴더명/경로 매칭, 탭하면 해당 폴더 상세로 이동) + **가수 (N명)** 섹션(탭하면 가수 전체 곡 화면)
+  - `가수별로 보기`: 전체 가수 목록과 가수별 전체 곡 화면(전체/셔플 재생, 곡 목록 재생·즐겨찾기·플레이리스트 담기)
   - `전체 재생` / `셔플 재생` 버튼
   - 계층형 폴더 탐색(폴더 상세에서도 하위 포함 전체/셔플 재생), `직속 N곡 · 하위 포함 M곡` 표시
-  - 곡 행: `LRC` 뱃지, 즐겨찾기 하트, `+` 플레이리스트 담기
+  - 곡 행: `LRC` 뱃지, 가수명, 즐겨찾기 하트, `+` 플레이리스트 담기
 - **가사 탭**
-  - UTF-8 `.lrc` 파서(CP949/EUC-KR 자동 폴백, 다중 타임스탬프, `[offset:ms]` 지원)
+  - 상단 앨범 커버 썸네일 + 곡 정보 헤더, UTF-8 `.lrc` 파서(CP949/EUC-KR 자동 폴백, 다중 타임스탬프, `[offset:ms]` 지원)
   - `-0.5s` / `+0.5s` 싱크 조절(곡별 저장, 0.1초 단위)
   - 가사 터치 시 해당 구간으로 시크, 활성 가사 자동 스크롤
 - **보관함 탭**
   - 즐겨찾기 목록(`전체/셔플 재생`)
-  - 플레이리스트 CRUD: `+ 새 목록`, 상세에서 이름 변경, 곡 순서 위/아래 이동, 곡 삭제, `전체/셔플 재생`
+  - 플레이리스트 CRUD: `+ 새 목록`, 상세에서 이름 변경, **편집 모드 없이 `≡` 핸들을 끌어 바로 순서 변경** 및 원터치 위/아래(`▲`/`▼`) 이동, 곡 삭제, `전체/셔플 재생`
   - 곡 담기 바텀시트에서 바로 새 플레이리스트를 만들며 담기 가능
-- **하단 미니 플레이어**: 시크바, 시간 표시, 곡 제목/폴더, 이전·재생/일시정지·다음·셔플 토글·반복 모드(`끔/전체/한곡`)
+- **하단 미니 플레이어**: 앨범 커버 썸네일(없으면 음표 아이콘), 시크바, 시간 표시, 곡 제목/가수(또는 폴더), 이전·재생/일시정지·다음·셔플 토글·반복 모드(`끔/전체/한곡`)
+  - 앨범 커버는 **현재 재생 중인 곡 1곡만** `Dispatchers.IO` 에서 백그라운드 추출하며, MediaItem `artworkData` 로도 넣어 알림창/잠금화면/제어센터에 표시합니다. 인덱스 JSON 캐시에는 이미지 데이터를 저장하지 않습니다.
 
 ## 프로젝트 구조
 
@@ -54,7 +59,7 @@ android/
         │   │   ├── core/       # Android 의존 없는 순수 로직 (단위 테스트 대상)
         │   │   │   ├── Models.kt / LrcParser.kt / FolderTree.kt
         │   │   │   ├── LibraryOps.kt / PlaybackQueue.kt
-        │   │   │   ├── ScanBuilder.kt / IndexCacheCodec.kt
+        │   │   │   ├── ScanBuilder.kt / IndexCacheCodec.kt / ArtistIndex.kt
         │   │   ├── data/SafLibrary.kt        # SAF 권한·스캔·캐시 파일 I/O
         │   │   ├── player/PlaybackService.kt # Media3 MediaSessionService
         │   │   ├── player/PlayerViewModel.kt # 앱 상태·재생 제어
@@ -66,6 +71,8 @@ android/
             ├── ScanBuilderTest.kt
             ├── FolderTree100kTest.kt
             ├── SearchAndQueueTest.kt
+            ├── ArtistAndCacheTest.kt      # 가수 검색·추론·그룹핑, 캐시 하위 호환, 폴더 검색, 불량 파일 스킵
+            ├── PlaybackQueuePerfTest.kt   # 10만 곡 셔플/전체재생/연속 playNext 성능 상한
             └── LibraryOpsTest.kt
 ```
 
@@ -159,5 +166,5 @@ jobs:
 
 ## 참고
 - iOS 버전과의 차이: iOS 는 AVFoundation 형식(`alac`, `aiff`, `caf` 포함)을 재생했지만, Android 는 ExoPlayer 가 기본 지원하는 `mp3/m4a/wav/flac/aac/ogg/opus` 를 스캔 대상으로 합니다.
-- 셔플 재생은 목록을 무작위 순서로 한 번 섞어 같은 곡이 중복 재생되지 않도록 하며, 재생 중 셔플을 켜거나 끄면 현재 곡을 유지한 채 순서만 다시 정렬합니다.
-- `library_index_v1.json` 캐시에는 SAF 문서를 다시 열기 위한 `docId`/`lrcDocId` 가 함께 저장됩니다.
+- 셔플 재생은 게으른 Fisher–Yates 순열로 같은 곡이 중복 재생되지 않도록 하며, 재생 중 셔플을 켜거나 끄면 현재 곡을 유지한 채 순서만 바꿉니다.
+- `library_index_v1.json` 캐시에는 SAF 문서를 다시 열기 위한 `docId`/`lrcDocId`, 가수(`artist`/`artistChecked`), 불량 파일 목록(`skippedFiles`)이 저장됩니다. (앨범 커버 이미지 데이터는 저장하지 않습니다)
