@@ -93,5 +93,7 @@ data class LibraryIndexCache(
     val rootName: String,
     val savedAt: Long,
     val tracks: List<CachedTrack>,
-    val skippedFiles: List<SkippedFile> = emptyList()
+    val skippedFiles: List<SkippedFile> = emptyList(),
+    /** 폴더(상대 경로, 루트는 "루트")별 마지막 수정 시각(ms). 증분 재스캔 판단에 쓴다. 기존 캐시에는 없을 수 있다. */
+    val folderMtimes: Map<String, Long> = emptyMap()
 )

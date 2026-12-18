@@ -74,6 +74,27 @@ struct CachedTrack: Codable {
     let artist: String?
     let artistChecked: Bool?
 
+    /// 증분 재스캔 등에서 메타데이터를 직접 지정해 만들 때 사용
+    init(
+        id: String,
+        name: String,
+        title: String,
+        folderPath: String,
+        ext: String,
+        lrcRelPath: String?,
+        artist: String?,
+        artistChecked: Bool? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.title = title
+        self.folderPath = folderPath
+        self.ext = ext
+        self.lrcRelPath = lrcRelPath
+        self.artist = artist
+        self.artistChecked = artistChecked
+    }
+
     init(track: TrackItem, rootPath: String, artistChecked: Bool? = nil) {
         self.id = track.id
         self.name = track.name
@@ -121,4 +142,7 @@ struct LibraryIndexCache: Codable {
     var savedAt: Date
     var tracks: [CachedTrack]
     var skippedFiles: [SkippedFile]? = nil
+    /// 폴더(상대 경로, 루트는 "루트")별 수정 시각(epoch seconds). 증분 재스캔 판단에 쓴다.
+    /// 기존 캐시 JSON에는 없을 수 있으므로 선택적(optional)으로 둔다.
+    var folderMtimes: [String: Double]? = nil
 }

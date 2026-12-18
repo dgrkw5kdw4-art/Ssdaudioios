@@ -71,10 +71,21 @@ private final class FolderTreeBuilder {
     }
 }
 
-/// 스캔 결과: 정상 곡 목록 + 건너뛴 불량 파일 목록
+/// 스캔 결과: 정상 곡 목록 + 건너뛴 불량 파일 목록 + 폴더별 수정 시각
 struct ScanResult {
     let tracks: [TrackItem]
     let skipped: [SkippedFile]
+    let folderMtimes: [String: Double]
+}
+
+/// 증분 재스캔 결과: 바뀐 폴더만 다시 읽고 수정 시각이 같은 폴더는 캐시를 재사용한다.
+struct IncrementalScanResult {
+    let tracks: [TrackItem]
+    let cachedTracks: [CachedTrack]
+    let skipped: [SkippedFile]
+    let folderMtimes: [String: Double]
+    let rescannedFolders: [String]
+    let reusedFolders: [String]
 }
 
 /// 백그라운드에서 한 번에 만들어 메인 스레드에 적용할 라이브러리 인덱스 묶음.
@@ -159,6 +170,11 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
     private var tagCheckedIds: Set<String> = []
     private var tagIndexGeneration: Int = 0
     private var tagIndexTask: Task<Void, Never>?
+    // 인덱스 캐시 저장용 폴더별 수정 시각 (증분 재스캔 판단)
+    private var currentFolderMtimes: [String: Double] = [:]
+    // 캐시 선표시 상태
+    private var cacheShownRootPath: String?
+    private var cacheDisplayGeneration: Int = 0
 
     // 재생 실패 자동 스킵 상태
     private var consecutivePlaybackFailures: Int = 0
@@ -178,6 +194,9 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
     private var mountRetryScheduled: Bool = false
 
     static let maxConsecutivePlaybackFailures = 8
+    /// 빠른 마운트 감지: 0.5초 간격으로 최대 10회(약 5초)
+    static let fastMountAttempts = 10
+    static let fastMountPollNanoseconds: UInt64 = 500_000_000
 
     override init() {
         super.init()
@@ -442,8 +461,15 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
     }
 
     // MARK: - Bookmark Auto-Reconnect
-    /// 저장된 북마크로 SSD에 다시 연결한다. 마운트가 조금 늦어 접근에 실패하면 2초 뒤 1회만 자동 재시도한다.
+    /// 저장된 북마크로 SSD에 다시 연결한다.
+    /// 1) 저장된 인덱스 캐시가 있으면 SSD 마운트 여부와 상관없이 즉시 화면에 선표시한다.
+    /// 2) SSD 접근이 아직 안 되는 경우 0.5초 간격으로 최대 10회(약 5초) 빠르게 마운트를 감지해
+    ///    연결되는 즉시 재생 가능 상태로 전환한다.
     func restoreSavedSSD(retryOnMountFailure: Bool = true) {
+        restoreSavedSSD(attemptsLeft: retryOnMountFailure ? Self.fastMountAttempts : 1)
+    }
+
+    private func restoreSavedSSD(attemptsLeft: Int) {
         guard let resolved = bookmarkManager.resolveBookmark() else {
             statusMessage = "저장된 SSD 폴더가 없습니다. 최초 1회 폴더를 연결해 주세요."
             return
@@ -451,21 +477,71 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
         if resolved.isStale {
             try? bookmarkManager.saveBookmark(for: resolved.url)
         }
+        let url = resolved.url
 
-        if connectAndScan(url: resolved.url, forceRescan: false) {
+        // 1) 캐시 선표시: 마운트 여부와 상관없이 캐시 목록을 먼저 보여 준다.
+        showCachedLibraryFirst(url: url)
+
+        // 2) SSD 접근 시도
+        if connectAndScan(url: url, forceRescan: false) {
             mountRetryScheduled = false
             return
         }
 
-        // SSD가 아직 마운트 중이라 startAccessing 이 실패한 경우 → 2초 뒤 1회 자동 재시도
-        guard retryOnMountFailure, !mountRetryScheduled else { return }
+        // 아직 마운트 전이면 0.5초 간격으로 최대 10회까지 빠르게 재시도
+        guard attemptsLeft > 1 else {
+            mountRetryScheduled = false
+            let cachedSuffix = tracks.isEmpty ? "" : " · 캐시 \(tracks.count)곡 표시 중"
+            statusMessage = "SSD가 연결되지 않았습니다. 연결 후 '재연결'을 눌러 주세요.\(cachedSuffix)"
+            return
+        }
         mountRetryScheduled = true
-        statusMessage = "SSD 연결 대기 중입니다. 2초 뒤 자동으로 다시 시도합니다."
+        let attemptNumber = Self.fastMountAttempts - attemptsLeft + 1
+        if tracks.isEmpty {
+            statusMessage = "SSD 연결 감지 중... (\(attemptNumber)/\(Self.fastMountAttempts - 1))"
+        }
         Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            try? await Task.sleep(nanoseconds: Self.fastMountPollNanoseconds)
             guard let self, self.mountRetryScheduled else { return }
-            self.mountRetryScheduled = false
-            self.restoreSavedSSD(retryOnMountFailure: false)
+            self.restoreSavedSSD(attemptsLeft: attemptsLeft - 1)
+        }
+    }
+
+    /// 저장된 인덱스 캐시를 SSD 접근 없이 즉시 화면에 올린다. (tracks 가 비어 있을 때만)
+    private func showCachedLibraryFirst(url: URL) {
+        guard tracks.isEmpty else { return }
+        connectedRootName = url.lastPathComponent
+        connectedRootURL = url
+        connectedRootPath = url.path
+        cacheDisplayGeneration += 1
+        let gen = cacheDisplayGeneration
+        statusMessage = "\(url.lastPathComponent) 캐시 불러오는 중..."
+
+        Task.detached(priority: .userInitiated) { [weak self] in
+            guard let cache = Self.loadIndexCache(rootURL: url), !cache.tracks.isEmpty else { return }
+            let restored = cache.tracks.map { $0.toTrackItem(rootURL: url) }
+            let byFolder = Self.groupTracksByFolder(restored)
+            let tree = Self.buildFolderTree(tracksByFolder: byFolder)
+            let prepared = Self.prepareLibrary(tracks: restored, byFolder: byFolder, tree: tree)
+            let checkedIds = Set(cache.tracks.compactMap { c -> String? in
+                (c.artist != nil || c.artistChecked == true) ? c.id : nil
+            })
+            let restoredSkipped = cache.skippedFiles ?? []
+            let mtimes = cache.folderMtimes ?? [:]
+            await MainActor.run { [weak self] in
+                guard let self, self.cacheDisplayGeneration == gen, self.tracks.isEmpty else { return }
+                self.applyPreparedLibrary(prepared, tagCheckedIds: checkedIds)
+                self.skippedFiles = restoredSkipped
+                self.currentFolderMtimes = mtimes
+                self.cacheShownRootPath = url.path
+                var status = "\(url.lastPathComponent) 연결됨 · \(restored.count)곡 (캐시)"
+                if !restoredSkipped.isEmpty {
+                    status += " · 불량 \(restoredSkipped.count)건 스킵"
+                }
+                self.statusMessage = status
+                self.isScanning = false
+                self.startBackgroundArtistIndexing()
+            }
         }
     }
 
@@ -474,7 +550,7 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
             try bookmarkManager.saveBookmark(for: url)
             mountRetryScheduled = false
             // 새 폴더를 고른 경우에는 그 폴더의 실제 내용으로 다시 스캔한다.
-            connectAndScan(url: url, forceRescan: true)
+            connectAndScan(url: url, forceRescan: true, fullScan: true)
         } catch {
             statusMessage = "폴더 북마크 저장 실패: \(error.localizedDescription)"
         }
@@ -484,24 +560,33 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
         restoreSavedSSD()
     }
 
-    /// 곡을 추가·삭제한 뒤 사용자가 직접 누르는 수동 재스캔 (캐시 무시하고 전체 스캔)
+    /// 곡을 추가·삭제한 뒤 사용자가 직접 누르는 수동 재스캔.
+    /// 기존 캐시가 있으면 폴더별 수정 시각을 비교해 바뀐 폴더만 다시 읽는 증분 재스캔을 한다.
     func rescanSSD() {
+        rescanSSD(fullScan: false)
+    }
+
+    /// 강제 전체 재스캔 (캐시 비교 없이 모든 파일을 다시 읽는다)
+    func rescanSSD(fullScan: Bool) {
         guard let url = connectedRootURL else {
             statusMessage = "먼저 SSD 폴더를 연결해 주세요."
             return
         }
         mountRetryScheduled = false
-        connectAndScan(url: url, forceRescan: true)
+        connectAndScan(url: url, forceRescan: true, fullScan: fullScan)
     }
 
     /// SSD 루트 폴더에 연결한다.
-    /// - `forceRescan == false`: 디스크에 유효한 인덱스 캐시가 있으면 SSD를 읽지 않고(자동 전체 스캔 없이) 캐시만으로 목록·폴더 트리를 복원한다.
-    /// - `forceRescan == true`: 새 폴더 선택·수동 재스캔에서만 전체 스캔을 수행한다.
+    /// - `forceRescan == false`: 유효한 인덱스 캐시가 있으면 SSD 파일을 읽지 않고 캐시만으로 복원한다.
+    /// - `forceRescan == true, fullScan == false`: 캐시와 폴더 수정 시각을 비교해 바뀐 폴더만 읽는 증분 재스캔.
+    /// - `fullScan == true`: 새 폴더 선택·강제 전체 재스캔. 모든 파일을 다시 읽는다.
     /// - Returns: 접근 권한을 얻어 연결 절차가 시작되면 `true`.
     @discardableResult
-    private func connectAndScan(url: URL, forceRescan: Bool = false) -> Bool {
+    private func connectAndScan(url: URL, forceRescan: Bool = false, fullScan: Bool = false) -> Bool {
         guard bookmarkManager.startAccessing(url) else {
-            statusMessage = "SSD가 연결되지 않았거나 접근 권한이 만료되었습니다."
+            if tracks.isEmpty {
+                statusMessage = "SSD가 연결되지 않았거나 접근 권한이 만료되었습니다."
+            }
             return false
         }
 
@@ -515,6 +600,18 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
             customQueueIndex = -1
         }
         connectedRootPath = rootPath
+
+        // 캐시 선표시로 이미 같은 라이브러리를 보여 주고 있으면 다시 읽지 않고 연결 상태만 갱신한다.
+        if !forceRescan, cacheShownRootPath == rootPath, !tracks.isEmpty {
+            isScanning = false
+            var status = "\(url.lastPathComponent) 연결됨 · \(tracks.count)곡 (캐시)"
+            if !skippedFiles.isEmpty {
+                status += " · 불량 \(skippedFiles.count)건 스킵"
+            }
+            statusMessage = status
+            startBackgroundArtistIndexing()
+            return true
+        }
 
         let audioExts = supportedAudioExts
         isScanning = true
@@ -534,10 +631,13 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
                     (c.artist != nil || c.artistChecked == true) ? c.id : nil
                 })
                 let restoredSkipped = cache.skippedFiles ?? []
+                let mtimes = cache.folderMtimes ?? [:]
                 await MainActor.run { [weak self] in
                     guard let self, self.scanGeneration == generation else { return }
                     self.applyPreparedLibrary(prepared, tagCheckedIds: checkedIds)
                     self.skippedFiles = restoredSkipped
+                    self.currentFolderMtimes = mtimes
+                    self.cacheShownRootPath = rootPath
                     self.isScanning = false
                     var status = "\(url.lastPathComponent) 연결됨 · \(restored.count)곡 (캐시)"
                     if !restoredSkipped.isEmpty {
@@ -549,7 +649,63 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
                 return
             }
 
-            // 2) 전체 스캔: 캐시가 없거나, 새 폴더를 골랐거나, 사용자가 재스캔을 눌렀을 때만
+            // 2) 증분 재스캔: 재스캔 요청이고 기존 캐시가 있으면 폴더 수정 시각이 바뀐 폴더만 다시 읽는다.
+            if !fullScan, let previousCache = Self.loadIndexCache(rootURL: url), !previousCache.tracks.isEmpty {
+                await MainActor.run { [weak self] in
+                    guard let self, self.scanGeneration == generation else { return }
+                    self.statusMessage = "\(url.lastPathComponent) 변경된 폴더 확인 중..."
+                }
+                if let incremental = Self.scanFolderIncremental(
+                    rootURL: url,
+                    audioExts: audioExts,
+                    previousTracks: previousCache.tracks,
+                    previousMtimes: previousCache.folderMtimes ?? [:],
+                    previousSkipped: previousCache.skippedFiles ?? [],
+                    progress: { count in
+                        Task { @MainActor [weak self] in
+                            guard let self, self.scanGeneration == generation, self.isScanning else { return }
+                            self.statusMessage = "\(url.lastPathComponent) 재스캔 중... \(count)곡"
+                        }
+                    }
+                ) {
+                    let incTracks = incremental.tracks
+                    let incCached = incremental.cachedTracks
+                    let skipped = incremental.skipped
+                    let mtimes = incremental.folderMtimes
+                    let byFolder = Self.groupTracksByFolder(incTracks)
+                    let tree = Self.buildFolderTree(tracksByFolder: byFolder)
+                    let prepared = Self.prepareLibrary(tracks: incTracks, byFolder: byFolder, tree: tree)
+                    let checkedIds = Set(incCached.compactMap { c -> String? in
+                        (c.artist != nil || c.artistChecked == true) ? c.id : nil
+                    })
+
+                    await MainActor.run { [weak self] in
+                        guard let self, self.scanGeneration == generation else { return }
+                        self.applyPreparedLibrary(prepared, tagCheckedIds: checkedIds)
+                        self.skippedFiles = skipped
+                        self.currentFolderMtimes = mtimes
+                        self.isScanning = false
+                        var status = "\(url.lastPathComponent) \(incTracks.count)곡 재스캔 완료 (재스캔 \(incremental.rescannedFolders.count)폴더 · 재사용 \(incremental.reusedFolders.count)폴더)"
+                        if !skipped.isEmpty {
+                            status += " · 불량 \(skipped.count)건 스킵"
+                        }
+                        self.statusMessage = status
+                        self.startBackgroundArtistIndexing()
+                    }
+
+                    // 다음 실행을 위한 인덱스 캐시 저장 (증분 결과)
+                    Self.saveIndexCache(
+                        incCached,
+                        rootPath: rootPath,
+                        rootName: url.lastPathComponent,
+                        skippedFiles: skipped,
+                        folderMtimes: mtimes
+                    )
+                    return
+                }
+            }
+
+            // 3) 전체 스캔: 캐시가 없거나, 새 폴더를 골랐거나, 강제 전체 재스캔일 때
             await MainActor.run { [weak self] in
                 guard let self, self.scanGeneration == generation else { return }
                 self.statusMessage = "\(url.lastPathComponent) 스캔 중..."
@@ -571,6 +727,7 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
 
             let scannedTracks = scanned.tracks
             let skipped = scanned.skipped
+            let mtimes = scanned.folderMtimes
             let byFolder = Self.groupTracksByFolder(scannedTracks)
             let tree = Self.buildFolderTree(tracksByFolder: byFolder)
             let prepared = Self.prepareLibrary(tracks: scannedTracks, byFolder: byFolder, tree: tree)
@@ -582,6 +739,8 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
                 guard let self, self.scanGeneration == generation else { return }
                 self.applyPreparedLibrary(prepared, tagCheckedIds: checkedIds)
                 self.skippedFiles = skipped
+                self.currentFolderMtimes = mtimes
+                self.cacheShownRootPath = rootPath
                 self.isScanning = false
                 var status = "\(url.lastPathComponent) \(scannedTracks.count)곡 스캔 완료 (LRC \(lrcCount)개)"
                 if !skipped.isEmpty {
@@ -591,8 +750,14 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
                 self.startBackgroundArtistIndexing()
             }
 
-            // 3) 다음 실행을 위한 로컬 인덱스 캐시 저장 (백그라운드)
-            Self.saveIndexCache(cachedTracks, rootPath: rootPath, rootName: url.lastPathComponent, skippedFiles: skipped)
+            // 4) 다음 실행을 위한 로컬 인덱스 캐시 저장 (백그라운드)
+            Self.saveIndexCache(
+                cachedTracks,
+                rootPath: rootPath,
+                rootName: url.lastPathComponent,
+                skippedFiles: skipped,
+                folderMtimes: mtimes
+            )
         }
 
         return true
@@ -636,8 +801,15 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
         return rel
     }
 
+    nonisolated private static func cleanRelativePath(_ rel: String) -> String {
+        var out = rel
+        while out.hasSuffix("/") { out.removeLast() }
+        while out.hasPrefix("/") { out.removeFirst() }
+        return out
+    }
+
     /// 상세 스캔: 0바이트·접근 불가·심볼릭 링크 등 불량 파일은 건너뛰고 [ScanResult.skipped] 에 기록한다.
-    /// 어떤 파일이 불량이어도 전체 스캔은 계속된다.
+    /// 어떤 파일이 불량이어도 전체 스캔은 계속된다. 폴더별 수정 시각도 함께 수집한다.
     nonisolated static func scanFolderDetailed(
         rootURL: URL,
         audioExts: Set<String>,
@@ -646,10 +818,14 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
         let fm = FileManager.default
         let rootPath = rootURL.path
         var skipped: [SkippedFile] = []
+        var folderMtimes: [String: Double] = [:]
+        if let m = (try? rootURL.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate {
+            folderMtimes[ssdRootFolderPath] = m.timeIntervalSince1970
+        }
 
         guard let enumerator = fm.enumerator(
             at: rootURL,
-            includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey, .isSymbolicLinkKey],
+            includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey, .isSymbolicLinkKey, .isDirectoryKey],
             options: [.skipsHiddenFiles],
             errorHandler: { url, _ in
                 // 접근 권한 오류·읽기 실패가 나도 스캔을 중단하지 않고 기록 후 계속한다.
@@ -664,17 +840,35 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
         var audioURLs: [URL] = []
         var lrcByDirAndBase: [String: URL] = [:]
         var lrcByBase: [String: URL] = [:]
-        var visitedDirs: Set<String> = []
 
         var lastReport = Date.distantPast
         for case let fileURL as URL in enumerator {
+            let name = fileURL.lastPathComponent
+            if name.hasPrefix(".") { continue }
             let ext = fileURL.pathExtension.lowercased()
             let isAudio = audioExts.contains(ext)
             let isLrc = ext == "lrc"
-            guard isAudio || isLrc else { continue }
-
-            let name = fileURL.lastPathComponent
-            if name.hasPrefix(".") { continue }
+            if !isAudio && !isLrc {
+                // 폴더 수정 시각 수집 (증분 재스캔 판단용)
+                var isDir = fileURL.hasDirectoryPath
+                var values: URLResourceValues? = nil
+                if isDir || ext.isEmpty {
+                    values = try? fileURL.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey, .contentModificationDateKey])
+                    if values?.isDirectory == true { isDir = true }
+                }
+                if isDir {
+                    if values == nil {
+                        values = try? fileURL.resourceValues(forKeys: [.isSymbolicLinkKey, .contentModificationDateKey])
+                    }
+                    guard values?.isSymbolicLink != true else { continue }
+                    let rel = cleanRelativePath(relativePath(of: fileURL, rootPath: rootPath))
+                    let key = rel.isEmpty ? ssdRootFolderPath : rel
+                    if let m = values?.contentModificationDate?.timeIntervalSince1970 {
+                        folderMtimes[key] = m
+                    }
+                }
+                continue
+            }
             let rel = relativePath(of: fileURL, rootPath: rootPath)
 
             let values: URLResourceValues
@@ -748,7 +942,7 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
             }
             return $0.name.localizedStandardCompare($1.name) == .orderedAscending
         }
-        return ScanResult(tracks: sorted, skipped: skipped)
+        return ScanResult(tracks: sorted, skipped: skipped, folderMtimes: folderMtimes)
     }
 
     /// 기존 호환용 스캔 함수 (불량 파일은 건너뛴 곡 목록만 반환)
@@ -758,6 +952,223 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
         progress: ((Int) -> Void)? = nil
     ) -> [TrackItem]? {
         scanFolderDetailed(rootURL: rootURL, audioExts: audioExts, progress: progress)?.tracks
+    }
+
+    /// 증분 재스캔: 폴더별 수정 시각을 비교해 수정 시각이 같은 폴더는 캐시된 곡 목록을 그대로
+    /// 재사용하고, 새로 생겼거나 수정 시각이 바뀐 폴더만 실제 파일을 다시 읽어 갱신한다.
+    /// 더 이상 존재하지 않는 폴더(삭제됨)는 결과에서 자동으로 빠진다.
+    nonisolated static func scanFolderIncremental(
+        rootURL: URL,
+        audioExts: Set<String>,
+        previousTracks: [CachedTrack],
+        previousMtimes: [String: Double],
+        previousSkipped: [SkippedFile] = [],
+        progress: ((Int) -> Void)? = nil
+    ) -> IncrementalScanResult? {
+        let fm = FileManager.default
+        let rootPath = rootURL.path
+        let prevByFolder = Dictionary(grouping: previousTracks, by: { $0.folderPath })
+
+        var skipped: [SkippedFile] = []
+        var skippedPaths = Set<String>()
+        func addSkipped(_ path: String, _ reason: String) {
+            if skippedPaths.insert(path).inserted {
+                skipped.append(SkippedFile(path: path, reason: reason))
+            }
+        }
+
+        var folderMtimes: [String: Double] = [:]
+        var rescanned: [String] = []
+        var reused: [String] = []
+        var resultCached: [CachedTrack] = []
+        var lrcByDirAndBase: [String: URL] = [:]
+        var lrcByBase: [String: URL] = [:]
+
+        struct DirInfo {
+            let folderKey: String
+            let mtime: Double?
+            let entries: [URL]
+            let unreadable: Bool
+        }
+        var dirInfos: [DirInfo] = []
+        var queue: [(url: URL, folderKey: String)] = [(rootURL, ssdRootFolderPath)]
+        var guardCount = 0
+
+        let resourceKeys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey, .isRegularFileKey, .fileSizeKey]
+
+        while !queue.isEmpty {
+            let current = queue.removeFirst()
+            guardCount += 1
+            if guardCount > 500_000 { break }
+            let dirURL = current.url
+            let folderKey = current.folderKey
+            let mtime = (try? dirURL.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate?.timeIntervalSince1970
+            let entries: [URL]
+            do {
+                entries = try fm.contentsOfDirectory(at: dirURL, includingPropertiesForKeys: Array(resourceKeys), options: [.skipsHiddenFiles])
+            } catch {
+                if folderKey == ssdRootFolderPath { return nil }
+                addSkipped(folderKey, "파일 접근 불가")
+                dirInfos.append(DirInfo(folderKey: folderKey, mtime: mtime, entries: [], unreadable: true))
+                continue
+            }
+            dirInfos.append(DirInfo(folderKey: folderKey, mtime: mtime, entries: entries, unreadable: false))
+            for entry in entries {
+                let name = entry.lastPathComponent
+                if name.hasPrefix(".") { continue }
+                let values = try? entry.resourceValues(forKeys: resourceKeys)
+                if values?.isSymbolicLink == true {
+                    let ext = entry.pathExtension.lowercased()
+                    if audioExts.contains(ext) || ext == "lrc" {
+                        addSkipped(cleanRelativePath(relativePath(of: entry, rootPath: rootPath)), "심볼릭 링크")
+                    }
+                    continue
+                }
+                if values?.isDirectory == true {
+                    let rel = cleanRelativePath(relativePath(of: entry, rootPath: rootPath))
+                    if !rel.isEmpty { queue.append((entry, rel)) }
+                    continue
+                }
+                let ext = entry.pathExtension.lowercased()
+                if ext == "lrc" {
+                    let rel = cleanRelativePath(relativePath(of: entry, rootPath: rootPath))
+                    if values == nil {
+                        addSkipped(rel, "파일 접근 불가")
+                        continue
+                    }
+                    if values?.isRegularFile == false {
+                        addSkipped(rel, "일반 파일 아님")
+                        continue
+                    }
+                    guard let size = values?.fileSize else {
+                        addSkipped(rel, "파일 정보 조회 실패")
+                        continue
+                    }
+                    if size <= 0 {
+                        addSkipped(rel, "0바이트 LRC 파일")
+                        continue
+                    }
+                    let dir = (rel as NSString).deletingLastPathComponent
+                    let base = entry.deletingPathExtension().lastPathComponent.trimmingCharacters(in: .whitespaces).lowercased()
+                    lrcByDirAndBase["\(dir)::\(base)"] = entry
+                    if lrcByBase[base] == nil { lrcByBase[base] = entry }
+                }
+            }
+        }
+
+        var lastReport = Date.distantPast
+        var processedAudio = 0
+        for info in dirInfos {
+            let folderKey = info.folderKey
+            if let m = info.mtime { folderMtimes[folderKey] = m }
+            let hadPrevious = previousMtimes[folderKey] != nil
+            let mtimeMatches: Bool = {
+                guard let cur = info.mtime, let prev = previousMtimes[folderKey] else { return false }
+                return abs(cur - prev) < 0.001
+            }()
+            let canReuse = !info.unreadable && mtimeMatches && hadPrevious
+
+            if canReuse {
+                reused.append(folderKey)
+                if let prev = prevByFolder[folderKey] {
+                    resultCached.append(contentsOf: prev)
+                }
+                continue
+            }
+            if info.unreadable {
+                // 접근 불가 폴더는 이전 캐시가 있으면 유지하고 사유만 기록한다.
+                if let prev = prevByFolder[folderKey] {
+                    resultCached.append(contentsOf: prev)
+                }
+                if let prevM = previousMtimes[folderKey], folderMtimes[folderKey] == nil {
+                    folderMtimes[folderKey] = prevM
+                }
+                continue
+            }
+
+            rescanned.append(folderKey)
+            for entry in info.entries {
+                let name = entry.lastPathComponent
+                if name.hasPrefix(".") { continue }
+                let ext = entry.pathExtension.lowercased()
+                guard audioExts.contains(ext) else { continue }
+                let rel = cleanRelativePath(relativePath(of: entry, rootPath: rootPath))
+                let values: URLResourceValues
+                do {
+                    values = try entry.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .isSymbolicLinkKey])
+                } catch {
+                    addSkipped(rel, "파일 접근 불가")
+                    continue
+                }
+                if values.isSymbolicLink == true {
+                    addSkipped(rel, "심볼릭 링크")
+                    continue
+                }
+                if values.isRegularFile == false {
+                    addSkipped(rel, "일반 파일 아님")
+                    continue
+                }
+                guard let size = values.fileSize else {
+                    addSkipped(rel, "파일 정보 조회 실패")
+                    continue
+                }
+                if size <= 0 {
+                    addSkipped(rel, "0바이트 파일")
+                    continue
+                }
+                let baseName = entry.deletingPathExtension().lastPathComponent
+                let baseKey = baseName.trimmingCharacters(in: .whitespaces).lowercased()
+                let dir = (rel as NSString).deletingLastPathComponent
+                let matched = lrcByDirAndBase["\(dir)::\(baseKey)"] ?? lrcByBase[baseKey]
+                let lrcRel: String? = matched.map { cleanRelativePath(relativePath(of: $0, rootPath: rootPath)) }
+                let artist = inferArtistFromFileName(baseName)
+                resultCached.append(CachedTrack(
+                    id: rel,
+                    name: name,
+                    title: baseName,
+                    folderPath: folderKey,
+                    ext: entry.pathExtension.uppercased(),
+                    lrcRelPath: lrcRel,
+                    artist: artist,
+                    artistChecked: artist != nil ? true : nil
+                ))
+                processedAudio += 1
+                if let progress {
+                    let now = Date()
+                    if now.timeIntervalSince(lastReport) >= 0.5 {
+                        lastReport = now
+                        progress(processedAudio)
+                    }
+                }
+            }
+        }
+        progress?(processedAudio)
+
+        // 수정 시각이 같아 재사용한 폴더의 이전 불량 기록은 그대로 유지한다.
+        let reusedSet = Set(reused)
+        for s in previousSkipped {
+            let dir = (s.path as NSString).deletingLastPathComponent
+            let key = dir.isEmpty ? ssdRootFolderPath : dir
+            if reusedSet.contains(key) || reusedSet.contains(s.path) {
+                addSkipped(s.path, s.reason)
+            }
+        }
+
+        let sortedCached = resultCached.sorted { a, b in
+            if a.folderPath != b.folderPath {
+                return a.folderPath.localizedStandardCompare(b.folderPath) == .orderedAscending
+            }
+            return a.name.localizedStandardCompare(b.name) == .orderedAscending
+        }
+        let tracks = sortedCached.map { $0.toTrackItem(rootURL: rootURL) }
+        return IncrementalScanResult(
+            tracks: tracks,
+            cachedTracks: sortedCached,
+            skipped: skipped,
+            folderMtimes: folderMtimes,
+            rescannedFolders: rescanned,
+            reusedFolders: reused
+        )
     }
 
     nonisolated static func groupTracksByFolder(_ tracks: [TrackItem]) -> [String: [TrackItem]] {
@@ -946,6 +1357,7 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
         let snapshot = tracks
         let checked = tagCheckedIds
         let skipped = skippedFiles
+        let mtimes = currentFolderMtimes
         let rootName = rootURL.lastPathComponent
 
         Task.detached(priority: .utility) { [weak self] in
@@ -960,7 +1372,13 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
                 self?.tagIndexGeneration == generation
             }
             guard stillValid else { return }
-            Self.saveIndexCache(cached, rootPath: rootPath, rootName: rootName, skippedFiles: skipped)
+            Self.saveIndexCache(
+                cached,
+                rootPath: rootPath,
+                rootName: rootName,
+                skippedFiles: skipped,
+                folderMtimes: mtimes
+            )
         }
     }
 
@@ -991,7 +1409,8 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
         _ tracks: [CachedTrack],
         rootPath: String,
         rootName: String,
-        skippedFiles: [SkippedFile] = []
+        skippedFiles: [SkippedFile] = [],
+        folderMtimes: [String: Double] = [:]
     ) {
         guard let url = indexCacheURL() else { return }
         let payload = LibraryIndexCache(
@@ -999,7 +1418,8 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
             rootName: rootName,
             savedAt: Date(),
             tracks: tracks,
-            skippedFiles: skippedFiles.isEmpty ? nil : skippedFiles
+            skippedFiles: skippedFiles.isEmpty ? nil : skippedFiles,
+            folderMtimes: folderMtimes.isEmpty ? nil : folderMtimes
         )
         guard let data = try? JSONEncoder().encode(payload) else { return }
         try? data.write(to: url, options: [.atomic])

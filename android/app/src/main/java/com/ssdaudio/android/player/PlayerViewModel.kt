@@ -134,6 +134,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
 
     // 인덱스 캐시(아티스트 태그 반영 저장용) 및 백그라운드 태그 인덱싱 상태
     private var currentCache: LibraryIndexCache? = null
+    private var cacheAppliedTreeUri: String? = null
     private var tagIndexGeneration = 0
     private var tagIndexJob: Job? = null
     private var consecutivePlaybackFailures = 0
@@ -329,8 +330,9 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
 
     /**
      * 저장된 SAF tree URI 로 SSD에 다시 연결한다.
-     * 마운트가 조금 늦어 루트 접근에 실패하면 2초 뒤 1회만 자동 재시도한다.
-     * 캐시가 있으면 SSD를 다시 읽지 않고(자동 전체 스캔 없이) 캐시만으로 목록을 복원한다.
+     * 1) 저장된 인덱스 캐시가 있으면 SSD 마운트 여부와 상관없이 즉시 화면에 선표시한다.
+     * 2) SSD 접근이 아직 안 되면 0.5초 간격으로 최대 10회(약 5초) 빠르게 마운트를 감지해
+     *    연결되는 즉시 재생 가능 상태로 전환한다.
      */
     fun restoreSavedSSD(retryOnMountFailure: Boolean = true) {
         viewModelScope.launch {
@@ -344,28 +346,75 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                 statusMessage = "저장된 SSD 접근 권한이 없습니다. '폴더 연결'로 다시 선택해 주세요."
                 return@launch
             }
-            val accessible = withContext(Dispatchers.IO) { saf.checkRootAccessible(uri) }
-            if (!accessible) {
-                if (retryOnMountFailure && !mountRetryScheduled) {
-                    mountRetryScheduled = true
-                    statusMessage = "SSD 연결 대기 중입니다. 2초 뒤 자동으로 다시 시도합니다."
+
+            // 1) 캐시 선표시: 마운트 여부와 상관없이 캐시 목록을 먼저 올린다.
+            if (tracks.isEmpty()) {
+                launch { showCachedLibraryFirst(uri) }
+            }
+
+            // 2) 0.5초 간격 빠른 마운트 감지 (최대 10회)
+            val maxAttempts = if (retryOnMountFailure) FAST_MOUNT_ATTEMPTS else 1
+            var attempt = 0
+            while (attempt < maxAttempts) {
+                val accessible = withContext(Dispatchers.IO) { saf.checkRootAccessible(uri) }
+                if (accessible) {
+                    mountRetryScheduled = false
                     mountRetryJob?.cancel()
-                    mountRetryJob = viewModelScope.launch {
-                        delay(2_000)
-                        if (mountRetryScheduled) {
-                            mountRetryScheduled = false
-                            restoreSavedSSD(retryOnMountFailure = false)
-                        }
-                    }
-                } else {
-                    statusMessage = "SSD가 연결되지 않았습니다. 연결 후 '재연결'을 눌러 주세요."
+                    if (connectedTreeUri != null && connectedTreeUri != uri) resetPlayerQueue()
+                    connectAndScan(uri, forceRescan = false)
+                    return@launch
                 }
-                return@launch
+                attempt++
+                if (attempt >= maxAttempts) break
+                if (tracks.isEmpty()) {
+                    statusMessage = "SSD 연결 감지 중... ($attempt/${maxAttempts - 1})"
+                }
+                delay(FAST_MOUNT_POLL_MS)
             }
             mountRetryScheduled = false
-            mountRetryJob?.cancel()
-            if (connectedTreeUri != null && connectedTreeUri != uri) resetPlayerQueue()
-            connectAndScan(uri, forceRescan = false)
+            val cachedSuffix = if (tracks.isNotEmpty()) " · 캐시 ${tracks.size}곡 표시 중" else ""
+            statusMessage = "SSD가 연결되지 않았습니다. 연결 후 '재연결'을 눌러 주세요.$cachedSuffix"
+        }
+    }
+
+    private data class PreparedCacheDisplay(
+        val tracks: List<TrackItem>,
+        val byFolder: Map<String, List<TrackItem>>,
+        val tree: List<FolderNode>,
+        val checkedIds: Set<String>
+    )
+
+    /** SSD 접근 없이 저장된 인덱스 캐시를 즉시 화면에 올린다. (tracks 가 비어 있을 때만) */
+    private fun showCachedLibraryFirst(treeUri: Uri) {
+        if (tracks.isNotEmpty()) return
+        val scanGenAtStart = scanGeneration
+        connectedTreeUri = treeUri
+        statusMessage = "SSD 캐시 불러오는 중..."
+        viewModelScope.launch {
+            val cache = withContext(Dispatchers.IO) { saf.loadCacheForDisplay(treeUri) }
+            if (cache == null || cache.tracks.isEmpty()) return@launch
+            val prepared = withContext(Dispatchers.IO) {
+                val restored = saf.restoreTracks(cache, treeUri)
+                val byFolder = FolderTree.groupTracksByFolder(restored)
+                val tree = FolderTree.buildFolderTree(byFolder)
+                val checked = HashSet<String>()
+                for (c in cache.tracks) {
+                    if (!c.artist.isNullOrBlank() || c.artistChecked) checked.add(c.id)
+                }
+                PreparedCacheDisplay(restored, byFolder, tree, checked)
+            }
+            // 그 사이 실제 연결/스캔이 시작됐거나 이미 다른 라이브러리가 표시됐으면 건너뛴다.
+            if (scanGeneration != scanGenAtStart || tracks.isNotEmpty()) return@launch
+            val rootName = cache.rootName.ifBlank { "SSD" }
+            connectedRootName = rootName
+            connectedRootDocId = cache.rootDocId
+            applyLibrary(prepared.tracks, prepared.byFolder, prepared.tree, cache, prepared.checkedIds, cache.skippedFiles)
+            cacheAppliedTreeUri = treeUri.toString()
+            var status = "$rootName 연결됨 · ${prepared.tracks.size}곡 (캐시)"
+            if (cache.skippedFiles.isNotEmpty()) status += " · 불량 ${cache.skippedFiles.size}건 스킵"
+            statusMessage = status
+            isScanning = false
+            startBackgroundTagIndexing()
         }
     }
 
@@ -380,7 +429,8 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             mountRetryScheduled = false
             mountRetryJob?.cancel()
             if (connectedTreeUri != null && connectedTreeUri != treeUri) resetPlayerQueue()
-            connectAndScan(treeUri, forceRescan = true)
+            cacheAppliedTreeUri = null
+            connectAndScan(treeUri, forceRescan = true, fullScan = true)
         }
     }
 
@@ -388,8 +438,14 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         restoreSavedSSD(retryOnMountFailure = true)
     }
 
-    /** 곡을 추가·삭제한 뒤 사용자가 직접 누르는 수동 재스캔 (캐시 무시하고 전체 스캔) */
+    /** 곡을 추가·삭제한 뒤 사용자가 직접 누르는 수동 재스캔.
+     *  기존 캐시가 있으면 폴더별 수정 시각을 비교해 바뀐 폴더만 다시 읽는 증분 재스캔을 한다. */
     fun rescanSSD() {
+        rescanSSD(fullScan = false)
+    }
+
+    /** 강제 전체 재스캔 (캐시 비교 없이 모든 파일을 다시 읽는다) */
+    fun rescanSSD(fullScan: Boolean) {
         val uri = connectedTreeUri ?: saf.savedTreeUri()
         if (uri == null) {
             statusMessage = "먼저 SSD 폴더를 연결해 주세요."
@@ -397,7 +453,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         }
         mountRetryScheduled = false
         mountRetryJob?.cancel()
-        connectAndScan(uri, forceRescan = true)
+        connectAndScan(uri, forceRescan = true, fullScan = fullScan)
     }
 
     private data class ConnectOutcome(
@@ -409,10 +465,23 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         val cached: Boolean,
         val lrcCount: Int,
         val skipped: List<SkippedFile> = emptyList(),
+        val incremental: Boolean = false,
+        val rescannedFolders: Int = 0,
+        val reusedFolders: Int = 0,
         val failed: Boolean = false
     )
 
-    private fun connectAndScan(treeUri: Uri, forceRescan: Boolean) {
+    private fun connectAndScan(treeUri: Uri, forceRescan: Boolean, fullScan: Boolean = false) {
+        // 캐시 선표시로 이미 같은 라이브러리를 보여 주고 있으면 다시 읽지 않고 연결 상태만 갱신한다.
+        if (!forceRescan && cacheAppliedTreeUri == treeUri.toString() && tracks.isNotEmpty()) {
+            val rootName = connectedRootName ?: "SSD"
+            var status = "$rootName 연결됨 · ${tracks.size}곡 (캐시)"
+            if (skippedFiles.isNotEmpty()) status += " · 불량 ${skippedFiles.size}건 스킵"
+            statusMessage = status
+            isScanning = false
+            return
+        }
+
         scanGeneration += 1
         val generation = scanGeneration
         connectedTreeUri = treeUri
@@ -455,7 +524,61 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                     }
                 }
 
-                // 2) 전체 스캔: 캐시가 없거나, 새 폴더를 골랐거나, 사용자가 재스캔을 눌렀을 때만
+                // 2) 증분 재스캔: 재스캔 요청이고 기존 캐시가 있으면 수정 시각이 바뀐 폴더만 다시 읽는다.
+                if (!fullScan) {
+                    val previousCache = runCatching { saf.loadCache(treeUri, rootName) }.getOrNull()
+                    if (previousCache != null && previousCache.tracks.isNotEmpty()) {
+                        withContext(Dispatchers.Main) {
+                            if (generation == scanGeneration) statusMessage = "$rootName 변경된 폴더 확인 중..."
+                        }
+                        val inc = saf.scanIncremental(
+                            treeUri = treeUri,
+                            audioExts = SafLibrary.DEFAULT_AUDIO_EXTS,
+                            previousCache = previousCache,
+                            isCancelled = { generation != scanGeneration },
+                            progress = { count ->
+                                viewModelScope.launch(Dispatchers.Main) {
+                                    if (generation == scanGeneration && isScanning) {
+                                        statusMessage = "$rootName 재스캔 중... ${count}곡"
+                                    }
+                                }
+                            }
+                        )
+                        if (inc != null) {
+                            val cacheObj = LibraryIndexCache(
+                                rootTreeUri = treeUri.toString(),
+                                rootDocId = rootDocId,
+                                rootName = rootName,
+                                savedAt = System.currentTimeMillis(),
+                                tracks = inc.cachedTracks,
+                                skippedFiles = inc.skipped,
+                                folderMtimes = inc.folderMtimes
+                            )
+                            saf.saveCache(cacheObj)
+                            val byFolder = FolderTree.groupTracksByFolder(inc.tracks)
+                            val tree = FolderTree.buildFolderTree(byFolder)
+                            val checked = HashSet<String>()
+                            for (c in inc.cachedTracks) {
+                                if (!c.artist.isNullOrBlank() || c.artistChecked) checked.add(c.id)
+                            }
+                            return@withContext ConnectOutcome(
+                                tracks = inc.tracks,
+                                byFolder = byFolder,
+                                tree = tree,
+                                cache = cacheObj,
+                                checkedIds = checked,
+                                cached = false,
+                                lrcCount = inc.lrcCount,
+                                skipped = inc.skipped,
+                                incremental = true,
+                                rescannedFolders = inc.rescannedFolders.size,
+                                reusedFolders = inc.reusedFolders.size
+                            )
+                        }
+                    }
+                }
+
+                // 3) 전체 스캔: 캐시가 없거나, 새 폴더를 골랐거나, 강제 전체 재스캔일 때
                 withContext(Dispatchers.Main) {
                     if (generation == scanGeneration) statusMessage = "$rootName 스캔 중..."
                 }
@@ -479,14 +602,15 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                     }
                 }
 
-                // 3) 다음 실행을 위한 로컬 인덱스 캐시 저장
+                // 4) 다음 실행·증분 재스캔을 위한 로컬 인덱스 캐시 저장
                 val cacheObj = LibraryIndexCache(
                     rootTreeUri = treeUri.toString(),
                     rootDocId = rootDocId,
                     rootName = rootName,
                     savedAt = System.currentTimeMillis(),
                     tracks = scanned.cachedTracks,
-                    skippedFiles = scanned.skipped
+                    skippedFiles = scanned.skipped,
+                    folderMtimes = scanned.folderMtimes
                 )
                 saf.saveCache(cacheObj)
                 val byFolder = FolderTree.groupTracksByFolder(scanned.tracks)
@@ -513,10 +637,11 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                 return@launch
             }
             applyLibrary(list, outcome.byFolder, outcome.tree, outcome.cache, outcome.checkedIds, outcome.skipped)
-            statusMessage = if (outcome.cached) {
-                "$rootName 연결됨 · ${list.size}곡 (캐시)"
-            } else {
-                "$rootName ${list.size}곡 스캔 완료 (LRC ${outcome.lrcCount}개)"
+            cacheAppliedTreeUri = treeUri.toString()
+            statusMessage = when {
+                outcome.cached -> "$rootName 연결됨 · ${list.size}곡 (캐시)"
+                outcome.incremental -> "$rootName ${list.size}곡 재스캔 완료 (재스캔 ${outcome.rescannedFolders}폴더 · 재사용 ${outcome.reusedFolders}폴더)"
+                else -> "$rootName ${list.size}곡 스캔 완료 (LRC ${outcome.lrcCount}개)"
             }
             if (outcome.skipped.isNotEmpty()) {
                 statusMessage = statusMessage + " · 불량 ${outcome.skipped.size}건 스킵"
@@ -679,6 +804,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         val base = currentCache ?: return
         val snapshot = tracks
         val checkedSnapshot = HashSet(tagCheckedIds)
+        val skippedSnapshot = skippedFiles
         viewModelScope.launch(Dispatchers.IO) {
             val artistById = HashMap<String, String>(snapshot.size)
             for (t in snapshot) {
@@ -694,7 +820,11 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                     else -> c
                 }
             }
-            val next = base.copy(tracks = updatedTracks, savedAt = System.currentTimeMillis())
+            val next = base.copy(
+                tracks = updatedTracks,
+                savedAt = System.currentTimeMillis(),
+                skippedFiles = skippedSnapshot
+            )
             saf.saveCache(next)
             withContext(Dispatchers.Main) {
                 if (generation == tagIndexGeneration) currentCache = next
@@ -1031,5 +1161,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         private const val TAG_SAVE_INTERVAL = 5_000
         private const val TAG_SAVE_MAX_MS = 120_000L
         private const val MAX_CONSECUTIVE_PLAYBACK_FAILURES = 8
+        private const val FAST_MOUNT_ATTEMPTS = 10
+        private const val FAST_MOUNT_POLL_MS = 500L
     }
 }

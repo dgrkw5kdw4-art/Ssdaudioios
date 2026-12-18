@@ -13,7 +13,9 @@ data class ScanOutcome(
     val cachedTracks: List<CachedTrack>,
     val lrcCount: Int,
     /** 스캔 중 건너뛴 불량 파일 목록 (0바이트·접근 불가 등) */
-    val skipped: List<SkippedFile> = emptyList()
+    val skipped: List<SkippedFile> = emptyList(),
+    /** 폴더별 마지막 수정 시각(ms). 키는 folderPath (루트는 SSD_ROOT_FOLDER_PATH) */
+    val folderMtimes: Map<String, Long> = emptyMap()
 )
 
 /**

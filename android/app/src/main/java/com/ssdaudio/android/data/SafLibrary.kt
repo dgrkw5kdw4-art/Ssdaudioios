@@ -9,7 +9,9 @@ import android.net.Uri
 import android.provider.DocumentsContract
 import com.ssdaudio.android.core.CachedTrack
 import com.ssdaudio.android.core.IndexCacheCodec
+import com.ssdaudio.android.core.IncrementalScanBuilder
 import com.ssdaudio.android.core.LibraryIndexCache
+import com.ssdaudio.android.core.SSD_ROOT_FOLDER_PATH
 import com.ssdaudio.android.core.ScanBuilder
 import com.ssdaudio.android.core.ScannedFile
 import com.ssdaudio.android.core.ScanOutcome
@@ -70,6 +72,29 @@ class SafLibrary(private val context: Context) {
 
     fun buildDocumentUri(treeUri: Uri, documentId: String): Uri =
         DocumentsContract.buildDocumentUriUsingTree(treeUri, documentId)
+
+    /** 폴더 문서의 마지막 수정 시각(ms). 증분 재스캔 판단에 쓴다. */
+    private fun queryDocumentLastModified(treeUri: Uri, documentId: String): Long? = runCatching {
+        val docUri = buildDocumentUri(treeUri, documentId)
+        context.contentResolver.query(
+            docUri,
+            arrayOf(DocumentsContract.Document.COLUMN_LAST_MODIFIED),
+            null, null, null
+        )?.use { cursor ->
+            if (cursor.moveToFirst() && !cursor.isNull(0)) cursor.getLong(0) else null
+        }
+    }.getOrNull()
+
+    /** 캐시를 표시용으로 느슨하게 읽는다. (SSD 마운트 전에도 tree URI 로 캐시를 찾을 수 있다) */
+    fun loadCacheForDisplay(treeUri: Uri): LibraryIndexCache? = runCatching {
+        val file = indexCacheFile()
+        if (!file.exists()) return null
+        val cache = IndexCacheCodec.decode(file.readText(Charsets.UTF_8)) ?: return null
+        if (cache.rootTreeUri == treeUri.toString()) return cache
+        val treeDocId = runCatching { rootDocumentId(treeUri) }.getOrDefault("")
+        val sameDoc = cache.rootDocId.isNotEmpty() && cache.rootDocId == treeDocId
+        if (sameDoc) cache else null
+    }.getOrNull()
 
     fun rootName(treeUri: Uri): String {
         val queried = runCatching {
@@ -210,10 +235,13 @@ class SafLibrary(private val context: Context) {
         val rootDocId = runCatching { rootDocumentId(treeUri) }.getOrNull() ?: return null
         val files = ArrayList<ScannedFile>()
         val skipped = ArrayList<SkippedFile>()
+        val folderMtimes = LinkedHashMap<String, Long>()
         val visitedDirs = HashSet<String>()
+        val dirMtimeByRel = HashMap<String, Long?>()
         val stack = ArrayDeque<Pair<String, String>>()
         stack.add(Pair(rootDocId, ""))
         visitedDirs.add(rootDocId)
+        queryDocumentLastModified(treeUri, rootDocId)?.let { folderMtimes[SSD_ROOT_FOLDER_PATH] = it }
 
         var audioFound = 0
         var lastProgressAt = 0L
@@ -223,6 +251,9 @@ class SafLibrary(private val context: Context) {
                 if (isCancelled()) return null
                 val (parentDocId, parentRel) = stack.removeLast()
                 val isRootDir = parentRel.isEmpty()
+                if (!isRootDir) {
+                    dirMtimeByRel[parentRel]?.let { folderMtimes[parentRel] = it }
+                }
                 val children = try {
                     queryChildren(treeUri, parentDocId)
                 } catch (e: SecurityException) {
@@ -239,17 +270,20 @@ class SafLibrary(private val context: Context) {
                     skipped.add(SkippedFile(parentRel, "파일 접근 불가"))
                     continue
                 }
-                for ((docId, name, mime, size) in children) {
+                for (child in children) {
                     if (isCancelled()) return null
-                    if (name.startsWith(".")) continue
-                    val relPath = if (parentRel.isEmpty()) name else "$parentRel/$name"
-                    if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
+                    if (child.name.startsWith(".")) continue
+                    val relPath = if (parentRel.isEmpty()) child.name else "$parentRel/${child.name}"
+                    if (child.mime == DocumentsContract.Document.MIME_TYPE_DIR) {
                         // 이미 방문한 문서 ID 면 순환 참조/중복 링크로 보고 다시 들어가지 않는다.
-                        if (visitedDirs.add(docId)) stack.add(Pair(docId, relPath))
+                        if (visitedDirs.add(child.docId)) {
+                            dirMtimeByRel[relPath] = child.lastModified
+                            stack.add(Pair(child.docId, relPath))
+                        }
                         continue
                     }
-                    files.add(ScannedFile(docId = docId, relPath = relPath, name = name, size = size))
-                    val ext = name.substringAfterLast('.', "").lowercase()
+                    files.add(ScannedFile(docId = child.docId, relPath = relPath, name = child.name, size = child.size))
+                    val ext = child.name.substringAfterLast('.', "").lowercase()
                     if (ext in audioExts) {
                         audioFound++
                         val now = System.currentTimeMillis()
@@ -273,14 +307,98 @@ class SafLibrary(private val context: Context) {
             audioExts = audioExts,
             uriFor = { docId -> buildDocumentUri(treeUri, docId).toString() }
         )
-        return outcome.copy(skipped = skipped + outcome.skipped)
+        return outcome.copy(
+            skipped = skipped + outcome.skipped,
+            folderMtimes = folderMtimes
+        )
+    }
+
+    /**
+     * 증분 재스캔: 현재 폴더 트리를 순회해 폴더별 수정 시각과 직속 파일 목록을 모으고,
+     * [IncrementalScanBuilder] 로 수정 시각이 바뀐 폴더만 다시 곡을 만들고 나머지는 캐시를 재사용한다.
+     * 반드시 백그라운드 스레드에서 호출해야 한다.
+     */
+    fun scanIncremental(
+        treeUri: Uri,
+        audioExts: Set<String> = DEFAULT_AUDIO_EXTS,
+        previousCache: LibraryIndexCache,
+        isCancelled: () -> Boolean = { false },
+        progress: (Int) -> Unit = {}
+    ): IncrementalScanBuilder.Result? {
+        val rootDocId = runCatching { rootDocumentId(treeUri) }.getOrNull() ?: return null
+        val rootMtime = queryDocumentLastModified(treeUri, rootDocId)
+        val folders = ArrayList<IncrementalScanBuilder.FolderScan>()
+        val visitedDirs = HashSet<String>()
+        val dirMtimeByRel = HashMap<String, Long?>()
+        val stack = ArrayDeque<Pair<String, String>>()
+        stack.add(Pair(rootDocId, ""))
+        visitedDirs.add(rootDocId)
+        var audioFound = 0
+        var lastProgressAt = 0L
+
+        while (stack.isNotEmpty()) {
+            if (isCancelled()) return null
+            val (parentDocId, parentRel) = stack.removeLast()
+            val isRootDir = parentRel.isEmpty()
+            val folderKey = if (isRootDir) SSD_ROOT_FOLDER_PATH else parentRel
+            val mtime = if (isRootDir) rootMtime else dirMtimeByRel[parentRel]
+            val children = try {
+                queryChildren(treeUri, parentDocId)
+            } catch (e: SecurityException) {
+                if (isRootDir) return null
+                folders.add(IncrementalScanBuilder.FolderScan(folderKey, mtime, emptyList(), "파일 접근 불가"))
+                continue
+            } catch (e: Exception) {
+                if (isRootDir) return null
+                folders.add(IncrementalScanBuilder.FolderScan(folderKey, mtime, emptyList(), "파일 접근 불가"))
+                continue
+            }
+            if (children == null) {
+                if (isRootDir) return null
+                folders.add(IncrementalScanBuilder.FolderScan(folderKey, mtime, emptyList(), "파일 접근 불가"))
+                continue
+            }
+            val files = ArrayList<ScannedFile>()
+            for (child in children) {
+                if (isCancelled()) return null
+                if (child.name.startsWith(".")) continue
+                val relPath = if (parentRel.isEmpty()) child.name else "$parentRel/${child.name}"
+                if (child.mime == DocumentsContract.Document.MIME_TYPE_DIR) {
+                    if (visitedDirs.add(child.docId)) {
+                        dirMtimeByRel[relPath] = child.lastModified
+                        stack.add(Pair(child.docId, relPath))
+                    }
+                    continue
+                }
+                files.add(ScannedFile(child.docId, relPath, child.name, child.size))
+                val ext = child.name.substringAfterLast('.', "").lowercase()
+                if (ext in audioExts) {
+                    audioFound++
+                    val now = System.currentTimeMillis()
+                    if (now - lastProgressAt >= 500L) {
+                        lastProgressAt = now
+                        progress(audioFound)
+                    }
+                }
+            }
+            folders.add(IncrementalScanBuilder.FolderScan(folderKey, mtime, files))
+        }
+        if (isCancelled()) return null
+        progress(audioFound)
+        return IncrementalScanBuilder.build(
+            folders = folders,
+            audioExts = audioExts,
+            previousCache = previousCache,
+            uriFor = { docId -> buildDocumentUri(treeUri, docId).toString() }
+        )
     }
 
     private data class ChildEntry(
         val docId: String,
         val name: String,
         val mime: String,
-        val size: Long?
+        val size: Long?,
+        val lastModified: Long? = null
     )
 
     private fun queryChildren(
@@ -292,18 +410,20 @@ class SafLibrary(private val context: Context) {
             DocumentsContract.Document.COLUMN_DOCUMENT_ID,
             DocumentsContract.Document.COLUMN_DISPLAY_NAME,
             DocumentsContract.Document.COLUMN_MIME_TYPE,
-            DocumentsContract.Document.COLUMN_SIZE
+            DocumentsContract.Document.COLUMN_SIZE,
+            DocumentsContract.Document.COLUMN_LAST_MODIFIED
         )
         val out = ArrayList<ChildEntry>()
         context.contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+            val sizeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
+            val modifiedIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
             while (cursor.moveToNext()) {
                 val docId = cursor.getString(0) ?: continue
                 val name = cursor.getString(1) ?: continue
                 val mime = cursor.getString(2) ?: ""
-                val size = if (cursor.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE) >= 0 && !cursor.isNull(3)) {
-                    cursor.getLong(3)
-                } else null
-                out.add(ChildEntry(docId, name, mime, size))
+                val size = if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) cursor.getLong(sizeIdx) else null
+                val modified = if (modifiedIdx >= 0 && !cursor.isNull(modifiedIdx)) cursor.getLong(modifiedIdx) else null
+                out.add(ChildEntry(docId, name, mime, size, modified))
             }
         } ?: return null
         return out

@@ -934,6 +934,95 @@ final class SSDAudioiOSTests: XCTestCase {
         XCTAssertEqual(Set((wrapped ?? []).map { $0.id }), Set(["Pop/good1.mp3", "Pop/BTS - Dynamite.mp3"]))
     }
 
+    // MARK: - Incremental Rescan (바뀐 폴더만 재스캔)
+
+    func testIncrementalScanReusesUnchangedFoldersAndRescansChangedOnes() throws {
+        let root = try makeTempDirectory(prefix: "IncrementalScan")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fm = FileManager.default
+
+        try writeDummyFile("A/a1.mp3", in: root)
+        try writeDummyFile("A/a2.mp3", in: root)
+        try writeDummyFile("B/b1.mp3", in: root)
+        try writeTextFile("[00:01.00]hi\n", "A/a1.lrc", in: root)
+
+        // 폴더 수정 시각을 고정해 증분 판단을 결정적으로 만든다.
+        let folderA = root.appendingPathComponent("A")
+        let folderB = root.appendingPathComponent("B")
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        let t1 = Date(timeIntervalSince1970: 1_700_000_060)
+        try fm.setAttributes([.modificationDate: t0], ofItemAtPath: folderA.path)
+        try fm.setAttributes([.modificationDate: t0], ofItemAtPath: folderB.path)
+
+        // 첫 전체 스캔 → 캐시 메타데이터 + 폴더 수정 시각
+        guard let first = AudioPlayerStore.scanFolderDetailed(rootURL: root, audioExts: supportedAudioExts) else {
+            XCTFail("first scan failed")
+            return
+        }
+        XCTAssertEqual(first.folderMtimes["A"] ?? 0, t0.timeIntervalSince1970, accuracy: 1.0)
+        XCTAssertEqual(first.folderMtimes["B"] ?? 0, t0.timeIntervalSince1970, accuracy: 1.0)
+        let cachedFirst = first.tracks.map { CachedTrack(track: $0, rootPath: root.path) }
+
+        // B 폴더만 변경: 기존 곡 삭제 + 새 곡 추가 + B 수정 시각 갱신
+        try fm.removeItem(at: folderB.appendingPathComponent("b1.mp3"))
+        try writeDummyFile("B/BTS - New.mp3", in: root)
+        try fm.setAttributes([.modificationDate: t1], ofItemAtPath: folderB.path)
+
+        guard let inc = AudioPlayerStore.scanFolderIncremental(
+            rootURL: root,
+            audioExts: supportedAudioExts,
+            previousTracks: cachedFirst,
+            previousMtimes: first.folderMtimes,
+            previousSkipped: first.skipped
+        ) else {
+            XCTFail("incremental scan failed")
+            return
+        }
+
+        // 수정 시각이 바뀐 B 폴더만 다시 스캔하고, A 폴더는 캐시를 재사용한다.
+        XCTAssertEqual(inc.rescannedFolders, ["B"])
+        XCTAssertTrue(inc.reusedFolders.contains("A"))
+        XCTAssertEqual(
+            Set(inc.tracks.map { $0.id }),
+            Set(["A/a1.mp3", "A/a2.mp3", "B/BTS - New.mp3"])
+        )
+        // 삭제된 b1 은 정리되고, 새 곡은 파일명에서 가수를 추론하며, A 의 기존 정보는 유지된다.
+        XCTAssertNil(inc.tracks.first { $0.id == "B/b1.mp3" })
+        XCTAssertEqual(inc.tracks.first { $0.id == "B/BTS - New.mp3" }?.artist, "BTS")
+        let a1 = inc.tracks.first { $0.id == "A/a1.mp3" }
+        XCTAssertEqual(a1?.lrcURL?.lastPathComponent, "a1.lrc")
+        XCTAssertEqual(inc.folderMtimes["B"] ?? 0, t1.timeIntervalSince1970, accuracy: 1.0)
+        XCTAssertEqual(inc.folderMtimes["A"] ?? 0, t0.timeIntervalSince1970, accuracy: 1.0)
+
+        // 캐시가 없는 첫 스캔에서는 모든 폴더를 다시 읽는다.
+        guard let noCache = AudioPlayerStore.scanFolderIncremental(
+            rootURL: root,
+            audioExts: supportedAudioExts,
+            previousTracks: [],
+            previousMtimes: [:],
+            previousSkipped: []
+        ) else {
+            XCTFail("incremental scan without cache failed")
+            return
+        }
+        XCTAssertTrue(Set(noCache.rescannedFolders).isSuperset(of: ["A", "B"]))
+        XCTAssertEqual(Set(noCache.tracks.map { $0.id }), Set(["A/a1.mp3", "A/a2.mp3", "B/BTS - New.mp3"]))
+    }
+
+    func testIndexCacheDecodesLegacyWithoutFolderMtimes() throws {
+        let legacy = """
+        {
+          "version": 1,
+          "rootPath": "/Volumes/SSD",
+          "rootName": "SSD",
+          "savedAt": 0,
+          "tracks": []
+        }
+        """
+        let decoded = try JSONDecoder().decode(LibraryIndexCache.self, from: Data(legacy.utf8))
+        XCTAssertNil(decoded.folderMtimes)
+    }
+
     // MARK: - 100k Shuffle/PlayAll Performance (멈춤 방지)
 
     @MainActor

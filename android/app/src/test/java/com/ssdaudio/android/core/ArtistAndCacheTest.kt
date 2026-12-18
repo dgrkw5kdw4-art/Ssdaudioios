@@ -212,6 +212,79 @@ class ArtistAndCacheTest {
         assertNull(track.artist)
         assertFalse(track.artistChecked)
         assertTrue(decoded.skippedFiles.isEmpty())
+        // folderMtimes 키가 없는 기존 캐시는 빈 맵으로 디코딩된다.
+        assertTrue(decoded.folderMtimes.isEmpty())
+    }
+
+    @Test
+    fun incrementalScanReusesUnchangedFoldersAndRescansChangedOnes() {
+        val audioExts = setOf("mp3", "m4a", "wav", "flac", "aac", "ogg", "opus")
+        val previous = LibraryIndexCache(
+            rootTreeUri = "content://tree/primary%3AMusic",
+            rootDocId = "root",
+            rootName = "Music",
+            savedAt = 100L,
+            tracks = listOf(
+                CachedTrack("A/a1.mp3", "d-a1", "a1.mp3", "a1", "A", "MP3", artist = "OldArtist", artistChecked = true),
+                CachedTrack("B/b1.mp3", "d-b1", "b1.mp3", "b1", "B", "MP3"),
+                CachedTrack("C/c1.mp3", "d-c1", "c1.mp3", "c1", "C", "MP3")
+            ),
+            skippedFiles = listOf(SkippedFile("A/bad.mp3", "0바이트 파일")),
+            folderMtimes = mapOf("루트" to 100L, "A" to 111L, "B" to 222L, "C" to 333L)
+        )
+        // A 는 수정 시각 그대로, B 는 파일 변경으로 mtime 변경, C 폴더는 삭제됨.
+        val folders = listOf(
+            IncrementalScanBuilder.FolderScan("루트", 100L, emptyList()),
+            IncrementalScanBuilder.FolderScan(
+                "A", 111L,
+                listOf(
+                    ScannedFile("d-a1", "A/a1.mp3", "a1.mp3", 4L),
+                    ScannedFile("d-bad", "A/bad.mp3", "bad.mp3", 0L)
+                )
+            ),
+            IncrementalScanBuilder.FolderScan(
+                "B", 299L,
+                listOf(
+                    ScannedFile("d-b1", "B/b1.mp3", "b1.mp3", 4L),
+                    ScannedFile("d-b2", "B/BTS - New.mp3", "BTS - New.mp3", 12L)
+                )
+            )
+        )
+
+        val result = IncrementalScanBuilder.build(
+            folders = folders,
+            audioExts = audioExts,
+            previousCache = previous,
+            uriFor = { docId -> "content://ssd/$docId" }
+        )
+
+        assertEquals(listOf("B"), result.rescannedFolders)
+        assertTrue(result.reusedFolders.contains("A"))
+        assertEquals(
+            setOf("A/a1.mp3", "B/b1.mp3", "B/BTS - New.mp3"),
+            result.tracks.map { it.id }.toSet()
+        )
+        // A 는 캐시의 artist/artistChecked 를 그대로 재사용하고, B 는 새로 스캔해 가수를 추론한다.
+        val a1 = result.cachedTracks.first { it.id == "A/a1.mp3" }
+        assertEquals("OldArtist", a1.artist)
+        assertTrue(a1.artistChecked)
+        assertEquals("BTS", result.tracks.first { it.id == "B/BTS - New.mp3" }.artist)
+        // 삭제된 C 폴더의 곡은 정리된다.
+        assertTrue(result.tracks.none { it.folderPath == "C" })
+        // 재사용한 A 폴더의 이전 불량 기록은 유지된다.
+        assertTrue(result.skipped.any { it.path == "A/bad.mp3" })
+        assertEquals(299L, result.folderMtimes["B"])
+        assertEquals(111L, result.folderMtimes["A"])
+
+        // 캐시가 없으면 모든 폴더를 다시 스캔한다.
+        val full = IncrementalScanBuilder.build(
+            folders = folders,
+            audioExts = audioExts,
+            previousCache = null,
+            uriFor = { docId -> "content://ssd/$docId" }
+        )
+        assertTrue(full.rescannedFolders.containsAll(listOf("A", "B")))
+        assertEquals(3, full.tracks.size)
     }
 
     @Test

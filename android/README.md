@@ -8,10 +8,8 @@ Kotlin + Jetpack Compose + Material 3 + Media3(ExoPlayer) 기반이며 `minSdk =
 ### 1. 외장 SSD 연결 (SAF) 및 2TB 대용량 최적화
 - `ACTION_OPEN_DOCUMENT_TREE` 로 최초 1회 SSD 음악 루트 폴더를 선택하면 `takePersistableUriPermission` 으로 읽기 권한을 저장합니다.
 - 다음 실행부터는 파일 앱을 거치지 않고 저장된 tree URI 로 자동 연결됩니다.
-- **캐시 우선 연결**: `filesDir/SSDAudioIndex/library_index_v1.json` 에 저장된 로컬 인덱스 캐시를 먼저 복원합니다.
-  자동 전체 스캔은 하지 않으므로 2TB·수십만 곡 환경에서도 연결 직후 UI 가 멈추지 않습니다. (`SSD 이름 연결됨 · N곡 (캐시)`)
-- **전체 스캔은 다음 경우에만 실행**: ① 캐시가 없을 때 ② `폴더 연결`로 새 폴더를 골랐을 때 ③ 상단 `재스캔` 버튼을 눌렀을 때
-- **연결 실패 시 1회 자동 재시도**: 앱 시작 시 SSD 가 아직 마운트되지 않아 루트에 접근하지 못하면 2초 뒤 한 번만 다시 시도합니다.
+- **캐시 선표시 + 빠른 마운트 감지**: `filesDir/SSDAudioIndex/library_index_v1.json` 캐시가 있으면 SSD 마운트 여부와 상관없이 먼저 화면에 목록을 올립니다. SSD 접근이 아직 안 잡힌 경우 0.5초 간격으로 최대 10회(약 5초) 빠르게 마운트를 감지해 연결되는 즉시 재생 가능 상태로 전환합니다. (`SSD 이름 연결됨 · N곡 (캐시)`)
+- **전체 스캔/증분 재스캔**: 전체 스캔은 ① 캐시가 없을 때 ② `폴더 연결`로 새 폴더를 골랐을 때만 실행됩니다. 상단 `재스캔`은 캐시에 저장된 폴더별 수정 시각(`folderMtimes`)을 비교해 **수정 시각이 같은 폴더는 캐시된 곡 목록을 그대로 재사용**하고 바뀐/새 폴더만 다시 읽으며 삭제된 폴더는 자동 정리하는 증분 재스캔을 합니다 (`N곡 재스캔 완료 (재스캔 M폴더 · 재사용 K폴더)`).
 - **대용량 셔플/전체 재생 멈춤 방지**: ExoPlayer(MediaController)에는 **현재 곡 1개만** `setMediaItems` 로 넘기고, 다음 곡 전환은 `STATE_ENDED`·수동 다음/이전·오류 스킵 때 직접 계산해 1곡씩 교체합니다. `PlaybackQueue` 는 목록을 복사하지 않고 참조만 보관하며 게으른 Fisher–Yates 순열로 셔플을 O(1) 에 시작합니다(10만 곡: 셔플 시작 <1ms, `playNext` 1,000회 ~1.6ms). 재생 오류(`onPlayerError`)가 나면 경로·사유를 기록하고 다음 곡으로 자동 스킵하며 연속 실패 8곡에서 멈춥니다.
 - 스캔은 `DocumentsContract.buildChildDocumentsUriUsingTree` 로 폴더별 자식을 직접 조회하는 빠른 백그라운드 스캔입니다.
   - 지원 오디오: `mp3`, `m4a`, `wav`, `flac`, `aac`, `ogg`, `opus` (ExoPlayer 기본 디코더 기준)
@@ -167,4 +165,4 @@ jobs:
 ## 참고
 - iOS 버전과의 차이: iOS 는 AVFoundation 형식(`alac`, `aiff`, `caf` 포함)을 재생했지만, Android 는 ExoPlayer 가 기본 지원하는 `mp3/m4a/wav/flac/aac/ogg/opus` 를 스캔 대상으로 합니다.
 - 셔플 재생은 게으른 Fisher–Yates 순열로 같은 곡이 중복 재생되지 않도록 하며, 재생 중 셔플을 켜거나 끄면 현재 곡을 유지한 채 순서만 바꿉니다.
-- `library_index_v1.json` 캐시에는 SAF 문서를 다시 열기 위한 `docId`/`lrcDocId`, 가수(`artist`/`artistChecked`), 불량 파일 목록(`skippedFiles`)이 저장됩니다. (앨범 커버 이미지 데이터는 저장하지 않습니다)
+- `library_index_v1.json` 캐시에는 SAF 문서를 다시 열기 위한 `docId`/`lrcDocId`, 가수(`artist`/`artistChecked`), 불량 파일 목록(`skippedFiles`), 폴더별 수정 시각(`folderMtimes`)이 저장됩니다. (앨범 커버 이미지 데이터는 저장하지 않습니다)
