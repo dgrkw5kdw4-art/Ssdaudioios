@@ -104,7 +104,12 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
     private var queue: [String] = []
     private var queueIndexById: [String: Int] = [:]
     private var connectedRootPath: String?
+    private var connectedRootURL: URL?
     private var scanGeneration: Int = 0
+    private var playGeneration: Int = 0
+    private var isLoadingTrack: Bool = false
+    /// 마운트 지연 대비 자동 재시도는 실행당 1회만 (무한 루프 금지)
+    private var mountRetryScheduled: Bool = false
 
     override init() {
         super.init()
@@ -134,7 +139,8 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
     }
 
     // MARK: - Bookmark Auto-Reconnect
-    func restoreSavedSSD() {
+    /// 저장된 북마크로 SSD에 다시 연결한다. 마운트가 조금 늦어 접근에 실패하면 2초 뒤 1회만 자동 재시도한다.
+    func restoreSavedSSD(retryOnMountFailure: Bool = true) {
         guard let resolved = bookmarkManager.resolveBookmark() else {
             statusMessage = "저장된 SSD 폴더가 없습니다. 최초 1회 폴더를 연결해 주세요."
             return
@@ -142,13 +148,30 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
         if resolved.isStale {
             try? bookmarkManager.saveBookmark(for: resolved.url)
         }
-        connectAndScan(url: resolved.url, saveNewBookmark: false)
+
+        if connectAndScan(url: resolved.url, forceRescan: false) {
+            mountRetryScheduled = false
+            return
+        }
+
+        // SSD가 아직 마운트 중이라 startAccessing 이 실패한 경우 → 2초 뒤 1회 자동 재시도
+        guard retryOnMountFailure, !mountRetryScheduled else { return }
+        mountRetryScheduled = true
+        statusMessage = "SSD 연결 대기 중입니다. 2초 뒤 자동으로 다시 시도합니다."
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            guard let self, self.mountRetryScheduled else { return }
+            self.mountRetryScheduled = false
+            self.restoreSavedSSD(retryOnMountFailure: false)
+        }
     }
 
     func selectNewSSDFolder(_ url: URL) {
         do {
             try bookmarkManager.saveBookmark(for: url)
-            connectAndScan(url: url, saveNewBookmark: false)
+            mountRetryScheduled = false
+            // 새 폴더를 고른 경우에는 그 폴더의 실제 내용으로 다시 스캔한다.
+            connectAndScan(url: url, forceRescan: true)
         } catch {
             statusMessage = "폴더 북마크 저장 실패: \(error.localizedDescription)"
         }
@@ -158,19 +181,30 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
         restoreSavedSSD()
     }
 
-    private func connectAndScan(url: URL, saveNewBookmark: Bool) {
-        guard bookmarkManager.startAccessing(url) else {
-            statusMessage = "SSD가 연결되지 않았거나 접근 권한이 만료되었습니다."
+    /// 곡을 추가·삭제한 뒤 사용자가 직접 누르는 수동 재스캔 (캐시 무시하고 전체 스캔)
+    func rescanSSD() {
+        guard let url = connectedRootURL else {
+            statusMessage = "먼저 SSD 폴더를 연결해 주세요."
             return
         }
-        if saveNewBookmark {
-            try? bookmarkManager.saveBookmark(for: url)
-        }
-        connectedRootName = url.lastPathComponent
-        isScanning = true
-        statusMessage = "\(url.lastPathComponent) 연결 중..."
+        mountRetryScheduled = false
+        connectAndScan(url: url, forceRescan: true)
+    }
 
-        let audioExts = supportedAudioExts
+    /// SSD 루트 폴더에 연결한다.
+    /// - `forceRescan == false`: 디스크에 유효한 인덱스 캐시가 있으면 SSD를 읽지 않고(자동 전체 스캔 없이) 캐시만으로 목록·폴더 트리를 복원한다.
+    /// - `forceRescan == true`: 새 폴더 선택·수동 재스캔에서만 전체 스캔을 수행한다.
+    /// - Returns: 접근 권한을 얻어 연결 절차가 시작되면 `true`.
+    @discardableResult
+    private func connectAndScan(url: URL, forceRescan: Bool = false) -> Bool {
+        guard bookmarkManager.startAccessing(url) else {
+            statusMessage = "SSD가 연결되지 않았거나 접근 권한이 만료되었습니다."
+            return false
+        }
+
+        connectedRootName = url.lastPathComponent
+        connectedRootURL = url
+
         let rootPath = url.path
         if let previous = connectedRootPath, previous != rootPath {
             // 다른 SSD/폴더로 바뀐 경우 이전 라이브러리 기반 큐 초기화
@@ -178,23 +212,34 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
         }
         connectedRootPath = rootPath
 
+        let audioExts = supportedAudioExts
+        isScanning = true
+        statusMessage = "\(url.lastPathComponent) 연결 중..."
+
         scanGeneration += 1
         let generation = scanGeneration
 
         Task.detached(priority: .userInitiated) { [weak self] in
-            // 1) 캐시가 있으면 즉시 목록·폴더 트리 복원 → 바로 재생 가능
-            if let cache = Self.loadIndexCache(rootURL: url), !cache.tracks.isEmpty {
+            // 1) 캐시 우선 연결: 강제 재스캔이 아니고 유효한 캐시가 있으면 SSD I/O 없이 즉시 복원
+            if !forceRescan, let cache = Self.loadIndexCache(rootURL: url), !cache.tracks.isEmpty {
                 let restored = cache.tracks.map { $0.toTrackItem(rootURL: url) }
                 let restoredByFolder = Self.groupTracksByFolder(restored)
                 let restoredTree = Self.buildFolderTree(tracksByFolder: restoredByFolder)
                 await MainActor.run { [weak self] in
                     guard let self, self.scanGeneration == generation else { return }
                     self.applyTracks(restored, byFolder: restoredByFolder, tree: restoredTree)
-                    self.statusMessage = "\(url.lastPathComponent) 캐시 복원 \(restored.count)곡 · SSD 새로고침 중..."
+                    self.isScanning = false
+                    self.statusMessage = "\(url.lastPathComponent) 연결됨 · \(restored.count)곡 (캐시)"
                 }
+                return
             }
 
-            // 2) 백그라운드 전체 스캔 (0.5초 간격으로 발견 곡 수 표시)
+            // 2) 전체 스캔: 캐시가 없거나, 새 폴더를 골랐거나, 사용자가 재스캔을 눌렀을 때만
+            await MainActor.run { [weak self] in
+                guard let self, self.scanGeneration == generation else { return }
+                self.statusMessage = "\(url.lastPathComponent) 스캔 중..."
+            }
+
             guard let scanned = Self.scanFolder(rootURL: url, audioExts: audioExts, progress: { count in
                 Task { @MainActor [weak self] in
                     guard let self, self.scanGeneration == generation, self.isScanning else { return }
@@ -218,12 +263,14 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
                 guard let self, self.scanGeneration == generation else { return }
                 self.applyTracks(scanned, byFolder: byFolder, tree: tree)
                 self.isScanning = false
-                self.statusMessage = "\(url.lastPathComponent) 자동 연결됨 · \(scanned.count)곡 (LRC \(lrcCount)개)"
+                self.statusMessage = "\(url.lastPathComponent) \(scanned.count)곡 스캔 완료 (LRC \(lrcCount)개)"
             }
 
             // 3) 다음 실행을 위한 로컬 인덱스 캐시 저장 (백그라운드)
             Self.saveIndexCache(cachedTracks, rootPath: rootPath, rootName: url.lastPathComponent)
         }
+
+        return true
     }
 
     private func applyTracks(_ newTracks: [TrackItem], byFolder: [String: [TrackItem]], tree: [FolderNode]) {
@@ -392,39 +439,97 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
     }
 
     // MARK: - Playback
+    /// 곡 열기(SSD 절전 해제 · 대용량 FLAC/WAV 헤더 파싱)와 LRC 파싱을 전부 백그라운드에서 수행해
+    /// 메인 스레드(UI)가 멈추지 않게 한다. 연속 탭 시에는 `playGeneration` 으로 최신 요청만 재생한다.
     func play(track: TrackItem, customQueue: [TrackItem]? = nil) {
         if let q = customQueue {
             setQueue(q.map { $0.id })
         }
-        var playable = tracksById[track.id] ?? track
-        if let lrcURL = playable.lrcURL, playable.lrcLines.isEmpty {
-            playable.lrcLines = LrcParser.parse(url: lrcURL)
-        }
+        let playable = tracksById[track.id] ?? track
 
-        do {
-            audioPlayer?.stop()
-            let player = try AVAudioPlayer(contentsOf: playable.fileURL)
-            player.delegate = self
-            player.prepareToPlay()
-            player.play()
-            audioPlayer = player
+        playGeneration += 1
+        let generation = playGeneration
 
-            currentTrack = playable
-            duration = player.duration
-            currentTime = 0
-            activeLyricIndex = -1
-            isPlaying = true
-            startTimer()
-            updateNowPlayingInfo()
-        } catch {
-            statusMessage = "재생 실패 (\(playable.ext)): \(error.localizedDescription)"
-            isPlaying = false
+        // 이전 재생은 즉시 멈추고, 새 곡은 백그라운드에서 연다.
+        audioPlayer?.stop()
+        audioPlayer = nil
+        stopTimer()
+        isPlaying = false
+        isLoadingTrack = true
+        currentTrack = playable
+        currentTime = 0
+        duration = 0
+        activeLyricIndex = -1
+        statusMessage = "\(playable.title) 불러오는 중..."
+
+        let fileURL = playable.fileURL
+        let lrcURL = playable.lrcURL
+        let preloadedLyrics = playable.lrcLines
+
+        Task.detached(priority: .userInitiated) { [weak self] in
+            var decodedLines = preloadedLyrics
+            if decodedLines.isEmpty, let lrcURL {
+                decodedLines = LrcParser.parse(url: lrcURL)
+            }
+            let lines = decodedLines
+
+            let loadedPlayer: AVAudioPlayer?
+            let failureMessage: String?
+            do {
+                let player = try AVAudioPlayer(contentsOf: fileURL)
+                player.prepareToPlay()
+                loadedPlayer = player
+                failureMessage = nil
+            } catch {
+                loadedPlayer = nil
+                failureMessage = error.localizedDescription
+            }
+
+            await MainActor.run { [weak self] in
+                guard let self else {
+                    loadedPlayer?.stop()
+                    return
+                }
+                guard self.playGeneration == generation else {
+                    // 더 최신 곡 요청이 있었으면 늦게 끝난 로딩 결과는 버린다.
+                    loadedPlayer?.stop()
+                    return
+                }
+                self.isLoadingTrack = false
+
+                guard let player = loadedPlayer else {
+                    self.isPlaying = false
+                    self.statusMessage = "재생 실패 (\(playable.ext)): \(failureMessage ?? "알 수 없는 오류")"
+                    return
+                }
+
+                player.delegate = self
+                player.play()
+                self.audioPlayer = player
+
+                var updated = playable
+                updated.lrcLines = lines
+                self.tracksById[updated.id] = updated
+                self.currentTrack = updated
+                self.duration = player.duration
+                self.currentTime = 0
+                self.activeLyricIndex = -1
+                self.isPlaying = true
+                self.statusMessage = "\(updated.title) 재생 중"
+                self.startTimer()
+                self.updateNowPlayingInfo()
+            }
         }
     }
 
     func togglePlayPause() {
+        if isLoadingTrack { return }
         guard let player = audioPlayer else {
-            if let first = tracks.first { play(track: first) }
+            if let current = currentTrack {
+                play(track: current)
+            } else if let first = tracks.first {
+                play(track: first)
+            }
             return
         }
         if player.isPlaying {

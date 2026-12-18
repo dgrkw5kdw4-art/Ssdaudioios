@@ -20,6 +20,10 @@ struct ContentView: View {
                         .lineLimit(1)
                 }
                 Spacer()
+                if store.isScanning {
+                    ProgressView()
+                        .controlSize(.small)
+                }
                 Button {
                     store.reconnectSSD()
                 } label: {
@@ -27,6 +31,20 @@ struct ContentView: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
+                .disabled(store.isScanning)
+                .accessibilityLabel("재연결")
+
+                // 곡을 추가·삭제했을 때만 직접 누르는 수동 재스캔 (평소 연결은 캐시만 사용)
+                Button {
+                    store.rescanSSD()
+                } label: {
+                    Text("재스캔")
+                        .font(.caption)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(store.connectedRootName == nil || store.isScanning)
+                .accessibilityLabel("SSD 다시 스캔")
 
                 Button("폴더 연결") {
                     showFolderPicker = true
