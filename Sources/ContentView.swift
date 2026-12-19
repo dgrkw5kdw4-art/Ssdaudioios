@@ -1022,7 +1022,7 @@ struct PlayShuffleButtons: View {
                         )
                     )
                     .clipShape(Capsule())
-                    .overlay(Capsule().stroke(HifiTheme.goldGradient.opacity(0.72), lineWidth: 1))
+                    .overlay(Capsule().stroke(HifiTheme.goldGradient, lineWidth: 1))
             }
             .buttonStyle(.plain)
             .disabled(tracks.isEmpty)
@@ -1594,7 +1594,7 @@ struct FullPlayerView: View {
                             .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
                             .overlay(
                                 RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                    .stroke(HifiTheme.goldGradient.opacity(0.8), lineWidth: 1)
+                                    .stroke(HifiTheme.goldGradient, lineWidth: 1)
                             )
 
                             if showLyrics {
