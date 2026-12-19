@@ -51,6 +51,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -87,19 +88,13 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-/** Hi-Fi 기기 스타일 카드: 브러시드 다크 그레이 표면 + 얇은 메탈릭 보더 */
+/** Hi-Fi 기기 스타일 카드: 브러시드 다크 메탈 표면 + 골드 헤어라인 베벨 */
 @Composable
 fun HifiCard(
     modifier: Modifier = Modifier,
     content: @Composable () -> Unit
 ) {
-    Surface(
-        modifier = modifier
-            .fillMaxWidth()
-            .border(1.dp, HifiBorder, RoundedCornerShape(14.dp)),
-        shape = RoundedCornerShape(14.dp),
-        color = HifiBrushed
-    ) {
+    Box(modifier = modifier.fillMaxWidth().hifiMetalPanel(RoundedCornerShape(14.dp))) {
         content()
     }
 }
@@ -114,10 +109,10 @@ fun FormatBadge(ext: String, modifier: Modifier = Modifier) {
             text = upper.ifEmpty { "AUDIO" },
             fontSize = 11.sp,
             fontWeight = FontWeight.Bold,
-            color = ChampagneGold,
+            color = GoldInk,
             modifier = Modifier
-                .background(BadgeGoldDim, RoundedCornerShape(5.dp))
-                .border(1.dp, ChampagneGold.copy(alpha = 0.55f), RoundedCornerShape(5.dp))
+                .background(GoldButtonBrush, RoundedCornerShape(5.dp))
+                .border(1.dp, GoldBezelBrush, RoundedCornerShape(5.dp))
                 .padding(horizontal = 8.dp, vertical = 3.dp)
         )
         if (hiRes) {
@@ -125,10 +120,10 @@ fun FormatBadge(ext: String, modifier: Modifier = Modifier) {
                 text = if (upper == "WAV") "무손실" else "HI-RES",
                 fontSize = 11.sp,
                 fontWeight = FontWeight.Bold,
-                color = HifiIvory,
+                color = ChampagneGold,
                 modifier = Modifier
-                    .background(Color(0xFF2B2A26), RoundedCornerShape(5.dp))
-                    .border(1.dp, ChampagneSoft.copy(alpha = 0.5f), RoundedCornerShape(5.dp))
+                    .background(Color(0xFF232019), RoundedCornerShape(5.dp))
+                    .border(1.dp, ChampagneSoft.copy(alpha = 0.6f), RoundedCornerShape(5.dp))
                     .padding(horizontal = 8.dp, vertical = 3.dp)
             )
         }
@@ -273,7 +268,14 @@ fun PlaybackSettingsSection(vm: PlayerViewModel, modifier: Modifier = Modifier) 
             }
             Switch(
                 checked = vm.normalizeVolume,
-                onCheckedChange = { vm.updateNormalizeVolume(it) }
+                onCheckedChange = { vm.updateNormalizeVolume(it) },
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = GoldInk,
+                    checkedTrackColor = ChampagneGold,
+                    uncheckedThumbColor = HifiMuted,
+                    uncheckedTrackColor = HifiBorder,
+                    uncheckedBorderColor = HifiBorder
+                )
             )
         }
         Spacer(Modifier.height(6.dp))
@@ -524,9 +526,10 @@ private fun DuplicateGroupCard(
 
 @Composable
 fun SmartMixSection(vm: PlayerViewModel, modifier: Modifier = Modifier) {
-    var selected by rememberSaveable { mutableStateOf(SmartMixFilter.LOSSLESS.name) }
+    // 기본값은 전체(라이브러리 전체 재생/셔플). 무손실 0곡인 라이브러리에서도 버튼이 바로 살아 있다.
+    var selected by rememberSaveable { mutableStateOf(SmartMixFilter.ALL.name) }
     val filter = remember(selected) {
-        runCatching { SmartMixFilter.valueOf(selected) }.getOrDefault(SmartMixFilter.LOSSLESS)
+        runCatching { SmartMixFilter.valueOf(selected) }.getOrDefault(SmartMixFilter.ALL)
     }
     val filtered by produceState<List<TrackItem>>(
         initialValue = emptyList(),
@@ -550,17 +553,25 @@ fun SmartMixSection(vm: PlayerViewModel, modifier: Modifier = Modifier) {
             modifier = Modifier.padding(horizontal = 12.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
+            Box(
+                Modifier
+                    .width(3.dp)
+                    .height(14.dp)
+                    .background(GoldButtonBrush, RoundedCornerShape(2.dp))
+            )
+            Spacer(Modifier.width(8.dp))
             Text(
                 "스마트 믹스",
                 style = MaterialTheme.typography.labelLarge,
                 color = GoldSectionLabel,
                 fontWeight = FontWeight.SemiBold,
+                letterSpacing = 1.sp,
                 modifier = Modifier.weight(1f)
             )
             Text(
                 "${filtered.size}곡 선택됨",
                 style = MaterialTheme.typography.labelSmall,
-                color = HifiMuted
+                color = ChampagneSoft
             )
         }
         Spacer(Modifier.height(6.dp))
@@ -570,31 +581,15 @@ fun SmartMixSection(vm: PlayerViewModel, modifier: Modifier = Modifier) {
         ) {
             SmartMixFilter.values().forEach { f ->
                 val isSelected = filter == f
-                FilterChip(
+                val c = counts[f]
+                HifiFilterChip(
+                    label = if (c != null) "${f.label} ${c}" else f.label,
                     selected = isSelected,
-                    onClick = { selected = f.name },
-                    label = {
-                        val c = counts[f]
-                        Text(
-                            text = if (c != null) "${f.label} ${c}" else f.label,
-                            fontSize = 12.sp,
-                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal
-                        )
-                    },
-                    colors = FilterChipDefaults.filterChipColors(
-                        selectedContainerColor = BadgeGoldDim,
-                        selectedLabelColor = ChampagneGold,
-                        labelColor = HifiMuted
-                    ),
-                    border = FilterChipDefaults.filterChipBorder(
-                        enabled = true,
-                        selected = isSelected,
-                        borderColor = HifiBorder,
-                        selectedBorderColor = ChampagneGold
-                    )
+                    onClick = { selected = f.name }
                 )
             }
         }
+        Spacer(Modifier.height(4.dp))
         PlayShuffleButtons(
             tracks = filtered,
             onPlayAll = { vm.playAll(filtered) },

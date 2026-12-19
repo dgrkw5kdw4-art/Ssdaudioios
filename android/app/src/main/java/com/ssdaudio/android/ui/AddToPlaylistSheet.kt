@@ -46,7 +46,8 @@ fun AddToPlaylistSheet(
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
-        sheetState = sheetState
+        sheetState = sheetState,
+        containerColor = HifiGunmetal
     ) {
         Column(
             modifier = Modifier

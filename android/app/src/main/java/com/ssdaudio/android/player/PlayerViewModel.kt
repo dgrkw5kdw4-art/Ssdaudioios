@@ -38,6 +38,9 @@ import com.ssdaudio.android.core.PlaybackQueue
 import com.ssdaudio.android.core.Playlist
 import com.ssdaudio.android.core.RepeatMode
 import com.ssdaudio.android.core.SavedLibraryData
+import com.ssdaudio.android.core.SSD_ROOT_FOLDER_PATH
+import com.ssdaudio.android.core.ScanPhase
+import com.ssdaudio.android.core.ScanProgress
 import com.ssdaudio.android.core.SkippedFile
 import com.ssdaudio.android.core.TrackItem
 import com.ssdaudio.android.data.SafLibrary
@@ -83,6 +86,9 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     var statusMessage by mutableStateOf("최초 1회 SSD 음악 폴더를 선택해 주세요.")
         private set
     var isScanning by mutableStateOf(false)
+        private set
+    /** 실시간 스캔 진행 상황 (스캔 중 실시간 곡/폴더/불량 카운트 + 완료 후 최종 합계) */
+    var scanProgress by mutableStateOf(ScanProgress())
         private set
     /** 스캔·태그 인덱싱·재생 중 건너뛴 불량 파일 목록 (상대 경로 + 사유) */
     var skippedFiles by mutableStateOf<List<SkippedFile>>(emptyList())
@@ -476,6 +482,12 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             if (cache.skippedFiles.isNotEmpty()) status += " · 불량 ${cache.skippedFiles.size}건 스킵"
             statusMessage = status
             isScanning = false
+            scanProgress = ScanProgress(
+                phase = ScanPhase.FINISHED,
+                trackCount = prepared.tracks.size,
+                folderCount = prepared.byFolder.keys.count { it != SSD_ROOT_FOLDER_PATH },
+                skippedCount = cache.skippedFiles.size
+            )
             startBackgroundTagIndexing()
             autoMergeLibraryFromSSD(treeUri)
         }
@@ -556,6 +568,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         connectedTreeUri = treeUri
         ssdReadOnly = false
         isScanning = true
+        scanProgress = ScanProgress(phase = ScanPhase.CONNECTING)
 
         viewModelScope.launch {
             val rootName = withContext(Dispatchers.IO) {
@@ -638,17 +651,28 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                     val previousCache = runCatching { saf.loadCache(treeUri, rootName) }.getOrNull()
                     if (previousCache != null && previousCache.tracks.isNotEmpty()) {
                         withContext(Dispatchers.Main) {
-                            if (generation == scanGeneration) statusMessage = "$rootName 변경된 폴더 확인 중..."
+                            if (generation == scanGeneration) {
+                                statusMessage = "$rootName 변경된 폴더 확인 중..."
+                                scanProgress = ScanProgress(phase = ScanPhase.CONNECTING)
+                            }
                         }
                         val inc = saf.scanIncremental(
                             treeUri = treeUri,
                             audioExts = SafLibrary.DEFAULT_AUDIO_EXTS,
                             previousCache = previousCache,
                             isCancelled = { generation != scanGeneration },
-                            progress = { count ->
+                            progress = { tick ->
                                 viewModelScope.launch(Dispatchers.Main) {
                                     if (generation == scanGeneration && isScanning) {
-                                        statusMessage = "$rootName 재스캔 중... ${count}곡"
+                                        statusMessage = "$rootName 재스캔 중... ${tick.trackCount}곡"
+                                        scanProgress = ScanProgress(
+                                            phase = ScanPhase.SCANNING,
+                                            currentFolder = tick.currentFolder,
+                                            trackCount = tick.trackCount,
+                                            folderCount = tick.folderCount,
+                                            skippedCount = tick.skippedCount,
+                                            incremental = true
+                                        )
                                     }
                                 }
                             }
@@ -689,16 +713,27 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
 
                 // 3) 전체 스캔: 캐시가 없거나, 새 폴더를 골랐거나, 강제 전체 재스캔일 때
                 withContext(Dispatchers.Main) {
-                    if (generation == scanGeneration) statusMessage = "$rootName 스캔 중..."
+                    if (generation == scanGeneration) {
+                        statusMessage = "$rootName 스캔 중..."
+                        scanProgress = ScanProgress(phase = ScanPhase.SCANNING)
+                    }
                 }
                 val scanned = saf.scan(
                     treeUri = treeUri,
                     audioExts = SafLibrary.DEFAULT_AUDIO_EXTS,
                     isCancelled = { generation != scanGeneration },
-                    progress = { count ->
+                    progress = { tick ->
                         viewModelScope.launch(Dispatchers.Main) {
                             if (generation == scanGeneration && isScanning) {
-                                statusMessage = "$rootName 스캔 중... ${count}곡 발견"
+                                statusMessage = "$rootName 스캔 중... ${tick.trackCount}곡"
+                                scanProgress = ScanProgress(
+                                    phase = ScanPhase.SCANNING,
+                                    currentFolder = tick.currentFolder,
+                                    trackCount = tick.trackCount,
+                                    folderCount = tick.folderCount,
+                                    skippedCount = tick.skippedCount,
+                                    incremental = false
+                                )
                             }
                         }
                     }
@@ -742,11 +777,21 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             isScanning = false
             val list = outcome.tracks
             if (outcome.failed || list == null) {
-                if (outcome.failed) statusMessage = "$rootName 스캔 실패 · 폴더 접근을 확인해 주세요."
+                if (outcome.failed) {
+                    statusMessage = "$rootName 스캔 실패 · 폴더 접근을 확인해 주세요."
+                    scanProgress = ScanProgress(phase = ScanPhase.FAILED)
+                }
                 return@launch
             }
             applyLibrary(list, outcome.byFolder, outcome.tree, outcome.cache, outcome.checkedIds, outcome.skipped)
             cacheAppliedTreeUri = treeUri.toString()
+            scanProgress = ScanProgress(
+                phase = ScanPhase.FINISHED,
+                trackCount = list.size,
+                folderCount = outcome.byFolder.keys.count { it != SSD_ROOT_FOLDER_PATH },
+                skippedCount = outcome.skipped.size,
+                incremental = outcome.incremental
+            )
             statusMessage = when {
                 outcome.indexLoaded -> "$rootName SSD 인덱스(${list.size}곡) 불러옴 — 스캔 생략"
                 outcome.cached -> "$rootName 연결됨 · ${list.size}곡 (캐시)"

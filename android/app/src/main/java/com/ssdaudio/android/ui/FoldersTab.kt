@@ -1,13 +1,16 @@
 package com.ssdaudio.android.ui
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -20,10 +23,12 @@ import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -35,13 +40,16 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.ssdaudio.android.core.ArtistIndex
 import com.ssdaudio.android.core.ArtistSummary
 import com.ssdaudio.android.core.FolderNode
 import com.ssdaudio.android.core.FolderTree
+import com.ssdaudio.android.core.LibrarySearch
 import com.ssdaudio.android.core.SSD_ROOT_FOLDER_PATH
 import com.ssdaudio.android.core.TrackItem
 import com.ssdaudio.android.player.PlayerViewModel
@@ -53,27 +61,24 @@ private const val SEARCH_LIMIT = 200
 private const val ARTIST_SEARCH_LIMIT = 50
 private const val FOLDER_SEARCH_LIMIT = 50
 
+private val EmptySearchResult = LibrarySearch.Result(emptyList(), emptyList(), emptyList(), emptyList())
+
 @Composable
 fun FoldersTab(vm: PlayerViewModel, onAddToPlaylist: (TrackItem) -> Unit) {
     var folderPaths by remember { mutableStateOf<List<String>>(emptyList()) }
     var searchText by rememberSaveable { mutableStateOf("") }
-    var searchResults by remember { mutableStateOf<List<TrackItem>>(emptyList()) }
-    var artistResults by remember { mutableStateOf<List<ArtistSummary>>(emptyList()) }
-    var folderResults by remember { mutableStateOf<List<FolderNode>>(emptyList()) }
-    var searchTruncated by remember { mutableStateOf(false) }
+    var searchResult by remember { mutableStateOf(EmptySearchResult) }
     var searching by remember { mutableStateOf(false) }
     var selectedArtist by rememberSaveable { mutableStateOf<String?>(null) }
     var showArtistList by rememberSaveable { mutableStateOf(false) }
 
     val trimmedQuery = searchText.trim()
 
-    // 디바운스(250ms) + 백그라운드 검색 (곡 상위 200곡 + 매칭 가수)
+    // 디바운스(250ms) + 백그라운드 검색.
+    // 결과 순서: ① 가수 폴더(가수 + 폴더) → ② 가수 곡(가수 일치 곡이 제목 일치보다 위)
     LaunchedEffect(searchText, vm.libraryVersion, vm.artistVersion) {
         if (trimmedQuery.isEmpty()) {
-            searchResults = emptyList()
-            artistResults = emptyList()
-            folderResults = emptyList()
-            searchTruncated = false
+            searchResult = EmptySearchResult
             searching = false
             return@LaunchedEffect
         }
@@ -83,15 +88,17 @@ fun FoldersTab(vm: PlayerViewModel, onAddToPlaylist: (TrackItem) -> Unit) {
         val artistsSnapshot = vm.artistSummaries()
         val foldersSnapshot = vm.folderTree
         val outcome = withContext(Dispatchers.Default) {
-            val trackOutcome = FolderTree.searchTracks(snapshot, trimmedQuery, SEARCH_LIMIT)
-            val artistOutcome = ArtistIndex.searchArtists(artistsSnapshot, trimmedQuery, ARTIST_SEARCH_LIMIT)
-            val folderOutcome = FolderTree.searchFolders(foldersSnapshot, trimmedQuery, FOLDER_SEARCH_LIMIT)
-            Triple(trackOutcome, artistOutcome, folderOutcome)
+            LibrarySearch.search(
+                tracks = snapshot,
+                artists = artistsSnapshot,
+                folderTree = foldersSnapshot,
+                rawQuery = trimmedQuery,
+                artistLimit = ARTIST_SEARCH_LIMIT,
+                folderLimit = FOLDER_SEARCH_LIMIT,
+                trackLimit = SEARCH_LIMIT
+            )
         }
-        searchResults = outcome.first.first
-        searchTruncated = outcome.first.second
-        artistResults = outcome.second
-        folderResults = outcome.third
+        searchResult = outcome
         searching = false
     }
 
@@ -106,7 +113,7 @@ fun FoldersTab(vm: PlayerViewModel, onAddToPlaylist: (TrackItem) -> Unit) {
     }
 
     Column(Modifier.fillMaxSize()) {
-        // 검색창 (루트에서만 표시)
+        // 검색창 (루트에서만 표시) — 건메탈 필드 + 골드 포커스 테두리
         if (folderPaths.isEmpty() && selectedArtist == null && !showArtistList) {
             OutlinedTextField(
                 value = searchText,
@@ -114,17 +121,46 @@ fun FoldersTab(vm: PlayerViewModel, onAddToPlaylist: (TrackItem) -> Unit) {
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 12.dp, vertical = 8.dp),
-                placeholder = { Text("가수·폴더·곡 제목 검색", style = MaterialTheme.typography.bodyMedium) },
-                leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
+                placeholder = {
+                    Text(
+                        "가수·폴더·곡 제목 검색",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = HifiMuted
+                    )
+                },
+                leadingIcon = {
+                    Icon(
+                        Icons.Filled.Search,
+                        contentDescription = null,
+                        tint = ChampagneGold
+                    )
+                },
                 trailingIcon = {
                     if (searchText.isNotEmpty()) {
                         IconButton(onClick = { searchText = "" }) {
-                            Icon(Icons.Filled.Clear, contentDescription = "검색어 지우기")
+                            Icon(
+                                Icons.Filled.Clear,
+                                contentDescription = "검색어 지우기",
+                                tint = HifiMuted
+                            )
                         }
                     }
                 },
                 singleLine = true,
-                shape = RoundedCornerShape(12.dp)
+                shape = RoundedCornerShape(12.dp),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedTextColor = HifiIvory,
+                    unfocusedTextColor = HifiIvory,
+                    focusedContainerColor = HifiGunmetal,
+                    unfocusedContainerColor = HifiGunmetal,
+                    cursorColor = GoldBright,
+                    focusedBorderColor = ChampagneGold,
+                    unfocusedBorderColor = HifiBorder,
+                    focusedLeadingIconColor = ChampagneGold,
+                    unfocusedLeadingIconColor = ChampagneGold,
+                    focusedTrailingIconColor = HifiMuted,
+                    unfocusedTrailingIconColor = HifiMuted
+                )
             )
         }
 
@@ -154,10 +190,7 @@ fun FoldersTab(vm: PlayerViewModel, onAddToPlaylist: (TrackItem) -> Unit) {
             trimmedQuery.isNotEmpty() -> SearchResults(
                 vm = vm,
                 query = trimmedQuery,
-                results = searchResults,
-                artists = artistResults,
-                folders = folderResults,
-                truncated = searchTruncated,
+                outcome = searchResult,
                 searching = searching,
                 onOpenArtist = { selectedArtist = it },
                 onOpenFolder = { folderPaths = listOf(it.path) },
@@ -178,45 +211,71 @@ fun FoldersTab(vm: PlayerViewModel, onAddToPlaylist: (TrackItem) -> Unit) {
 private fun SearchResults(
     vm: PlayerViewModel,
     query: String,
-    results: List<TrackItem>,
-    artists: List<ArtistSummary>,
-    folders: List<FolderNode>,
-    truncated: Boolean,
+    outcome: LibrarySearch.Result,
     searching: Boolean,
     onOpenArtist: (String) -> Unit,
     onOpenFolder: (FolderNode) -> Unit,
     onAddToPlaylist: (TrackItem) -> Unit
 ) {
+    val tracks = outcome.tracks
+    val artistFolders = outcome.artists
+    val folderMatches = outcome.folders
+
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(bottom = 16.dp)
     ) {
-        // 표시 순서: ① 아티스트(가수) → ② 매칭 폴더 → ③ 곡 제목 검색 결과
-        if (artists.isNotEmpty()) {
-            item(key = "artist-header") {
-                SectionHeader("가수 (${artists.size})")
+        // ① 가수 폴더 섹션 (가수 요약 + 가수/폴더명이 일치하는 폴더) — 항상 가장 먼저
+        if (outcome.artistFolderCount > 0) {
+            item(key = "artist-folder-header") {
+                SectionHeader("가수 폴더 (${outcome.artistFolderCount})")
             }
-            items(items = artists, key = { "artist-${it.key}" }) { artist ->
+            items(items = artistFolders, key = { "artist-${it.key}" }) { artist ->
                 ArtistRow(artist = artist, onClick = { onOpenArtist(artist.name) })
             }
-        }
-        if (folders.isNotEmpty()) {
-            item(key = "folder-header") {
-                SectionHeader("폴더 (${folders.size}개)")
-            }
-            items(items = folders, key = { "folder-${it.path}" }) { node ->
+            items(items = folderMatches, key = { "folder-${it.path}" }) { node ->
                 FolderNodeRow(node = node, onClick = { onOpenFolder(node) })
             }
         }
-        item(key = "search-header") {
-            Text(
-                text = "곡 검색 결과 (${results.size}곡)",
-                style = MaterialTheme.typography.labelLarge,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
-            )
+
+        // ② 가수 곡 섹션 (가수 일치 곡 → 제목 일치 곡 순서)
+        if (tracks.isNotEmpty()) {
+            item(key = "artist-track-header") {
+                SectionHeader("가수 곡 (${tracks.size}곡)")
+            }
+            items(items = outcome.artistTracks, key = { "artist-track-${it.id}" }) { track ->
+                TrackRow(
+                    track = track,
+                    isCurrent = vm.currentTrack?.id == track.id,
+                    isFavorite = vm.favorites.contains(track.id),
+                    onClick = { vm.playTrack(track, tracks) },
+                    onToggleFavorite = { vm.toggleFavorite(track.id) },
+                    onAddToPlaylist = { onAddToPlaylist(track) }
+                )
+            }
+            if (outcome.artistTracks.isNotEmpty() && outcome.titleTracks.isNotEmpty()) {
+                item(key = "title-match-sublabel") {
+                    Text(
+                        text = "제목 일치",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = ChampageneSubLabel,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                    )
+                }
+            }
+            items(items = outcome.titleTracks, key = { "title-track-${it.id}" }) { track ->
+                TrackRow(
+                    track = track,
+                    isCurrent = vm.currentTrack?.id == track.id,
+                    isFavorite = vm.favorites.contains(track.id),
+                    onClick = { vm.playTrack(track, tracks) },
+                    onToggleFavorite = { vm.toggleFavorite(track.id) },
+                    onAddToPlaylist = { onAddToPlaylist(track) }
+                )
+            }
         }
-        if (results.isEmpty() && !searching) {
+
+        if (outcome.artistFolderCount == 0 && tracks.isEmpty() && !searching) {
             item(key = "search-empty") {
                 Text(
                     text = "'$query' 검색 결과가 없습니다.",
@@ -226,17 +285,17 @@ private fun SearchResults(
                 )
             }
         }
-        items(items = results, key = { it.id }) { track ->
-            TrackRow(
-                track = track,
-                isCurrent = vm.currentTrack?.id == track.id,
-                isFavorite = vm.favorites.contains(track.id),
-                onClick = { vm.playTrack(track, results) },
-                onToggleFavorite = { vm.toggleFavorite(track.id) },
-                onAddToPlaylist = { onAddToPlaylist(track) }
-            )
+        if (searching) {
+            item(key = "search-loading") {
+                Text(
+                    text = "검색 중…",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = HifiMuted,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                )
+            }
         }
-        if (truncated) {
+        if (outcome.truncated) {
             item(key = "search-truncated") {
                 Text(
                     text = "상위 ${SEARCH_LIMIT}곡만 표시합니다. 검색어를 더 입력해 결과를 좁혀보세요.",
@@ -249,34 +308,46 @@ private fun SearchResults(
     }
 }
 
+private val ChampageneSubLabel = ChampagneSoft.copy(alpha = 0.8f)
+
 @Composable
 private fun ArtistRow(artist: ArtistSummary, onClick: () -> Unit) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable(onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Icon(
-            imageVector = Icons.Filled.Person,
-            contentDescription = null,
-            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.size(20.dp)
-        )
-        Spacer(Modifier.width(10.dp))
-        Text(
-            text = artist.name,
-            style = MaterialTheme.typography.bodyMedium,
-            fontWeight = FontWeight.Medium,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f)
-        )
-        Text(
-            text = "${artist.trackCount}곡",
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
+    Column(Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable(onClick = onClick)
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(
+                imageVector = Icons.Filled.Person,
+                contentDescription = null,
+                tint = ChampagneGold,
+                modifier = Modifier.size(20.dp)
+            )
+            Spacer(Modifier.width(10.dp))
+            Text(
+                text = artist.name,
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.Medium,
+                color = HifiIvory,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            Text(
+                text = "${artist.trackCount}곡",
+                style = MaterialTheme.typography.labelSmall,
+                color = ChampagneSoft
+            )
+            Spacer(Modifier.width(4.dp))
+            Text("›", color = ChampagneGold.copy(alpha = 0.8f), fontSize = 18.sp)
+        }
+        androidx.compose.material3.HorizontalDivider(
+            color = HifiBorderSoft.copy(alpha = 0.55f),
+            thickness = 1.dp,
+            modifier = Modifier.padding(horizontal = 12.dp)
         )
     }
 }
@@ -301,18 +372,23 @@ private fun ArtistListScreen(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 IconButton(onClick = onBack) {
-                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "뒤로")
+                    Icon(
+                        Icons.AutoMirrored.Filled.ArrowBack,
+                        contentDescription = "뒤로",
+                        tint = ChampagneGold
+                    )
                 }
                 Column(Modifier.weight(1f)) {
                     Text(
                         text = "가수",
                         style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold
+                        fontWeight = FontWeight.SemiBold,
+                        color = HifiIvory
                     )
                     Text(
                         text = "${artists.size}명",
                         style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = HifiMuted
                     )
                 }
             }
@@ -357,20 +433,25 @@ private fun ArtistDetailScreen(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 IconButton(onClick = onBack) {
-                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "뒤로")
+                    Icon(
+                        Icons.AutoMirrored.Filled.ArrowBack,
+                        contentDescription = "뒤로",
+                        tint = ChampagneGold
+                    )
                 }
                 Column(Modifier.weight(1f)) {
                     Text(
                         text = artistName,
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold,
+                        color = HifiIvory,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
                     Text(
                         text = "${tracks.size}곡",
                         style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = HifiMuted
                     )
                 }
             }
@@ -410,6 +491,71 @@ private fun ArtistDetailScreen(
 }
 
 @Composable
+private fun LibraryStatsPlate(vm: PlayerViewModel) {
+    val progress = vm.scanProgress
+    val folderTotal = if (progress.folderCount > 0) progress.folderCount else vm.folderTree.size
+    val skipped = if (progress.skippedCount > 0) progress.skippedCount else vm.skippedFiles.size
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 8.dp)
+            .hifiMetalPanel(RoundedCornerShape(12.dp))
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(
+                "${vm.tracks.size}",
+                fontSize = 20.sp,
+                fontWeight = FontWeight.Bold,
+                color = GoldBright
+            )
+            Text("총 곡", fontSize = 10.sp, color = HifiMuted)
+        }
+        StatDivider()
+        Column(Modifier.weight(1f)) {
+            Text(
+                "${vm.folderTree.size}",
+                fontSize = 20.sp,
+                fontWeight = FontWeight.Bold,
+                color = HifiIvory
+            )
+            Text("대분류", fontSize = 10.sp, color = HifiMuted)
+        }
+        StatDivider()
+        Column(Modifier.weight(1f)) {
+            Text(
+                "$folderTotal",
+                fontSize = 20.sp,
+                fontWeight = FontWeight.Bold,
+                color = HifiIvory
+            )
+            Text("폴더", fontSize = 10.sp, color = HifiMuted)
+        }
+        StatDivider()
+        Column(Modifier.weight(1f)) {
+            Text(
+                "$skipped",
+                fontSize = 20.sp,
+                fontWeight = FontWeight.Bold,
+                color = if (skipped > 0) RoseGold else HifiSilver
+            )
+            Text("불량", fontSize = 10.sp, color = HifiMuted)
+        }
+    }
+}
+
+@Composable
+private fun StatDivider() {
+    Box(
+        Modifier
+            .width(1.dp)
+            .height(30.dp)
+            .background(HifiBorder)
+    )
+}
+
+@Composable
 private fun FolderRoot(
     vm: PlayerViewModel,
     onOpenFolder: (FolderNode) -> Unit,
@@ -434,41 +580,10 @@ private fun FolderRoot(
             }
         } else {
             item(key = "summary") {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Icon(
-                        Icons.Filled.MusicNote,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Spacer(Modifier.width(6.dp))
-                    Text(
-                        "${vm.tracks.size}곡",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Spacer(Modifier.weight(1f))
-                    Text(
-                        "대분류 ${vm.folderTree.size}개",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
+                LibraryStatsPlate(vm)
             }
             item(key = "smart-mix") {
                 SmartMixSection(vm)
-            }
-            item(key = "play-shuffle-all") {
-                PlayShuffleButtons(
-                    tracks = vm.tracks,
-                    onPlayAll = { vm.playAll(vm.tracks) },
-                    onShufflePlay = { vm.shufflePlay(vm.tracks) }
-                )
             }
             item(key = "artists-entry") {
                 Row(
@@ -481,20 +596,23 @@ private fun FolderRoot(
                     Icon(
                         imageVector = Icons.Filled.Person,
                         contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        tint = ChampagneGold,
                         modifier = Modifier.size(20.dp)
                     )
                     Spacer(Modifier.width(10.dp))
                     Text(
                         text = "가수별로 보기",
                         style = MaterialTheme.typography.bodyMedium,
+                        color = HifiIvory,
                         modifier = Modifier.weight(1f)
                     )
                     Text(
                         text = "${artistCount}명",
                         style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = ChampagneSoft
                     )
+                    Spacer(Modifier.width(4.dp))
+                    Text("›", color = ChampagneGold.copy(alpha = 0.8f), fontSize = 18.sp)
                 }
             }
             item(key = "folders-header") {
@@ -572,7 +690,8 @@ private fun FolderDetail(
                 IconButton(onClick = onBack) {
                     Icon(
                         Icons.AutoMirrored.Filled.ArrowBack,
-                        contentDescription = "뒤로"
+                        contentDescription = "뒤로",
+                        tint = ChampagneGold
                     )
                 }
                 Column(Modifier.weight(1f)) {
@@ -580,13 +699,14 @@ private fun FolderDetail(
                         node.name,
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold,
+                        color = HifiIvory,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
                     Text(
                         "직속 ${node.directTrackCount}곡 · 하위 포함 ${node.trackCount}곡",
                         style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = HifiMuted
                     )
                 }
             }

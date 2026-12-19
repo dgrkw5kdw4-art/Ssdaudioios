@@ -88,6 +88,43 @@ struct IncrementalScanResult {
     let reusedFolders: [String]
 }
 
+/// 스캔 단계 (상단 스캔 진행 배너 표시용)
+enum ScanPhase: String {
+    case idle, connecting, scanning, finished, failed
+}
+
+/// 라이브러리 스캔 진행 상황.
+/// 스캔·재스캔 중에는 실시간 곡/폴더/불량 수와 현재 탐색 중인 폴더를,
+/// 끝난 뒤에는 최종 합계를 담는다.
+struct ScanProgress: Equatable {
+    var phase: ScanPhase = .idle
+    var currentFolder: String = ""
+    var trackCount: Int = 0
+    var folderCount: Int = 0
+    var skippedCount: Int = 0
+    var incremental: Bool = false
+    var isActive: Bool { phase == .connecting || phase == .scanning }
+}
+
+/// 스캔 중 주기적으로 전달되는 진행 틱
+struct ScanTick: Equatable {
+    let currentFolder: String
+    let trackCount: Int
+    let folderCount: Int
+    let skippedCount: Int
+}
+
+/// 통합 검색 결과 (① 가수 폴더 → ② 가수 곡: 가수 일치 곡이 제목 일치보다 위)
+struct LibrarySearchResult {
+    let artists: [ArtistSummary]
+    let folders: [FolderNode]
+    let artistTracks: [TrackItem]
+    let titleTracks: [TrackItem]
+    let truncated: Bool
+    var tracks: [TrackItem] { artistTracks + titleTracks }
+    var artistFolderCount: Int { artists.count + folders.count }
+}
+
 /// 백그라운드에서 한 번에 만들어 메인 스레드에 적용할 라이브러리 인덱스 묶음.
 /// 수십만 곡에서도 캐시 복원·스캔 완료 시 메인 스레드가 멈추지 않도록 준비를 백그라운드에서 끝낸다.
 struct PreparedLibrary {
@@ -118,6 +155,8 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
     @Published var connectedRootName: String?
     @Published var statusMessage: String = "최초 1회 SSD 음악 폴더를 선택해 주세요."
     @Published var isScanning: Bool = false
+    /// 실시간 스캔 진행 상황 (스캔 중 실시간 곡/폴더/불량 카운트 + 완료 후 최종 합계)
+    @Published var scanProgress: ScanProgress = ScanProgress()
     /// 스캔·태그 인덱싱·재생 중 건너뛴 불량 파일 (상대 경로 + 사유)
     @Published var skippedFiles: [SkippedFile] = []
 
@@ -429,6 +468,67 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
         return out
     }
 
+    /// 통합 검색 결과 정렬: ① 가수 폴더(가수 요약 + 폴더) → ② 가수 곡(가수 일치 곡이 제목 일치보다 위).
+    nonisolated static func searchLibrary(
+        tracks: [TrackItem],
+        artists: [ArtistSummary],
+        folderTree: [FolderNode],
+        query rawQuery: String,
+        artistLimit: Int = 50,
+        folderLimit: Int = 50,
+        trackLimit: Int = 200
+    ) -> LibrarySearchResult {
+        let query = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else {
+            return LibrarySearchResult(artists: [], folders: [], artistTracks: [], titleTracks: [], truncated: false)
+        }
+        let matchedArtists = searchArtists(in: artists, query: query, limit: artistLimit)
+        let matchedFolders = searchFolders(in: folderTree, query: query, limit: folderLimit)
+
+        var artistTracks: [TrackItem] = []
+        artistTracks.reserveCapacity(min(trackLimit, 64))
+        var truncated = false
+        for track in tracks {
+            guard let artist = track.artist, !artist.isEmpty,
+                  artist.localizedStandardContains(query) else { continue }
+            if artistTracks.count >= trackLimit {
+                truncated = true
+                break
+            }
+            artistTracks.append(track)
+        }
+
+        var titleTracks: [TrackItem] = []
+        titleTracks.reserveCapacity(min(trackLimit, 64))
+        var remaining = max(0, trackLimit - artistTracks.count)
+        if remaining > 0 {
+            for track in tracks {
+                if let artist = track.artist, !artist.isEmpty, artist.localizedStandardContains(query) {
+                    continue
+                }
+                guard track.title.localizedStandardContains(query) else { continue }
+                if remaining <= 0 {
+                    truncated = true
+                    break
+                }
+                titleTracks.append(track)
+                remaining -= 1
+            }
+        }
+        return LibrarySearchResult(
+            artists: matchedArtists,
+            folders: matchedFolders,
+            artistTracks: artistTracks,
+            titleTracks: titleTracks,
+            truncated: truncated
+        )
+    }
+
+    /// 폴더 트리 전체 폴더 수 (하위 폴더 포함)
+    nonisolated static func totalFolderCount(in nodes: [FolderNode]) -> Int {
+        nodes.reduce(0) { $0 + 1 + totalFolderCount(in: $1.children) }
+    }
+
     /// 가수 이름에서 검색어를 찾는다. (대소문자·로캘 표준 비교, 최대 limit 명)
     nonisolated static func searchArtists(
         in artists: [ArtistSummary],
@@ -579,6 +679,12 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
                 }
                 self.statusMessage = status
                 self.isScanning = false
+                self.scanProgress = ScanProgress(
+                    phase: .finished,
+                    trackCount: restored.count,
+                    folderCount: Self.totalFolderCount(in: tree),
+                    skippedCount: restoredSkipped.count
+                )
                 self.startBackgroundArtistIndexing()
                 self.autoSyncLibraryFromSSD(rootURL: url)
             }
@@ -651,6 +757,12 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
                 status += " · 불량 \(skippedFiles.count)건 스킵"
             }
             statusMessage = status
+            scanProgress = ScanProgress(
+                phase: .finished,
+                trackCount: tracks.count,
+                folderCount: Self.totalFolderCount(in: folderTree),
+                skippedCount: skippedFiles.count
+            )
             startBackgroundArtistIndexing()
             autoSyncLibraryFromSSD(rootURL: url)
             return true
@@ -658,6 +770,7 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
 
         let audioExts = supportedAudioExts
         isScanning = true
+        scanProgress = ScanProgress(phase: .connecting)
         statusMessage = "\(url.lastPathComponent) 연결 중..."
 
         scanGeneration += 1
@@ -687,6 +800,12 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
                         status += " · 불량 \(restoredSkipped.count)건 스킵"
                     }
                     self.statusMessage = status
+                    self.scanProgress = ScanProgress(
+                        phase: .finished,
+                        trackCount: restored.count,
+                        folderCount: Self.totalFolderCount(in: tree),
+                        skippedCount: restoredSkipped.count
+                    )
                     self.startBackgroundArtistIndexing()
                     self.autoSyncLibraryFromSSD(rootURL: url)
                 }
@@ -717,6 +836,7 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
                 await MainActor.run { [weak self] in
                     guard let self, self.scanGeneration == generation else { return }
                     self.statusMessage = "\(url.lastPathComponent) 변경된 폴더 확인 중..."
+                    self.scanProgress = ScanProgress(phase: .connecting)
                 }
                 if let incremental = Self.scanFolderIncremental(
                     rootURL: url,
@@ -728,6 +848,20 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
                         Task { @MainActor [weak self] in
                             guard let self, self.scanGeneration == generation, self.isScanning else { return }
                             self.statusMessage = "\(url.lastPathComponent) 재스캔 중... \(count)곡"
+                        }
+                    },
+                    onTick: { tick in
+                        Task { @MainActor [weak self] in
+                            guard let self, self.scanGeneration == generation, self.isScanning else { return }
+                            self.statusMessage = "\(url.lastPathComponent) 재스캔 중... \(tick.trackCount)곡"
+                            self.scanProgress = ScanProgress(
+                                phase: .scanning,
+                                currentFolder: tick.currentFolder,
+                                trackCount: tick.trackCount,
+                                folderCount: tick.folderCount,
+                                skippedCount: tick.skippedCount,
+                                incremental: true
+                            )
                         }
                     }
                 ) {
@@ -753,6 +887,13 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
                             status += " · 불량 \(skipped.count)건 스킵"
                         }
                         self.statusMessage = status
+                        self.scanProgress = ScanProgress(
+                            phase: .finished,
+                            trackCount: incTracks.count,
+                            folderCount: Self.totalFolderCount(in: tree),
+                            skippedCount: skipped.count,
+                            incremental: true
+                        )
                         self.startBackgroundArtistIndexing()
                         self.autoSyncLibraryFromSSD(rootURL: url)
                     }
@@ -782,6 +923,7 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
             await MainActor.run { [weak self] in
                 guard let self, self.scanGeneration == generation else { return }
                 self.statusMessage = "\(url.lastPathComponent) 스캔 중..."
+                self.scanProgress = ScanProgress(phase: .scanning)
             }
 
             guard let scanned = Self.scanFolderDetailed(rootURL: url, audioExts: audioExts, progress: { count in
@@ -789,10 +931,24 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
                     guard let self, self.scanGeneration == generation, self.isScanning else { return }
                     self.statusMessage = "\(url.lastPathComponent) 스캔 중... \(count)곡 발견"
                 }
+            }, onTick: { tick in
+                Task { @MainActor [weak self] in
+                    guard let self, self.scanGeneration == generation, self.isScanning else { return }
+                    self.statusMessage = "\(url.lastPathComponent) 스캔 중... \(tick.trackCount)곡"
+                    self.scanProgress = ScanProgress(
+                        phase: .scanning,
+                        currentFolder: tick.currentFolder,
+                        trackCount: tick.trackCount,
+                        folderCount: tick.folderCount,
+                        skippedCount: tick.skippedCount,
+                        incremental: false
+                    )
+                }
             }) else {
                 await MainActor.run { [weak self] in
                     guard let self, self.scanGeneration == generation else { return }
                     self.isScanning = false
+                    self.scanProgress = ScanProgress(phase: .failed)
                     self.statusMessage = "\(url.lastPathComponent) 스캔 실패 · 폴더 접근을 확인해 주세요."
                 }
                 return
@@ -820,6 +976,13 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
                     status += " · 불량 \(skipped.count)건 스킵"
                 }
                 self.statusMessage = status
+                self.scanProgress = ScanProgress(
+                    phase: .finished,
+                    trackCount: scannedTracks.count,
+                    folderCount: Self.totalFolderCount(in: tree),
+                    skippedCount: skipped.count,
+                    incremental: false
+                )
                 self.startBackgroundArtistIndexing()
                 self.autoSyncLibraryFromSSD(rootURL: url)
             }
@@ -874,6 +1037,12 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
         currentFolderMtimes = restored.folderMtimes
         cacheShownRootPath = rootURL.path
         isScanning = false
+        scanProgress = ScanProgress(
+            phase: .finished,
+            trackCount: restored.tracks.count,
+            folderCount: Self.totalFolderCount(in: folderTree),
+            skippedCount: restored.skipped.count
+        )
         var status = "\(rootURL.lastPathComponent) SSD 인덱스(\(restored.tracks.count)곡) 불러옴 — 스캔 생략"
         if !restored.skipped.isEmpty {
             status += " · 불량 \(restored.skipped.count)건 스킵"
@@ -970,6 +1139,7 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
         scanGeneration += 1
         let generation = scanGeneration
         isScanning = true
+        scanProgress = ScanProgress(phase: .connecting)
         ssdIndexNotice = "SSD 인덱스 불러오는 중..."
         statusMessage = "\(rootName) SSD 인덱스 불러오는 중..."
         Task.detached(priority: .userInitiated) { [weak self] in
@@ -981,6 +1151,7 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
                 await MainActor.run { [weak self] in
                     guard let self, self.scanGeneration == generation else { return }
                     self.isScanning = false
+                    self.scanProgress = ScanProgress(phase: .failed)
                     self.ssdIndexNotice = exists
                         ? "SSD의 SSDAudio_index.json 을 읽을 수 없습니다."
                         : "SSD에 SSDAudio_index.json 파일이 없습니다."
@@ -1053,12 +1224,14 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
     nonisolated static func scanFolderDetailed(
         rootURL: URL,
         audioExts: Set<String>,
-        progress: ((Int) -> Void)? = nil
+        progress: ((Int) -> Void)? = nil,
+        onTick: ((ScanTick) -> Void)? = nil
     ) -> ScanResult? {
         let fm = FileManager.default
         let rootPath = rootURL.path
         var skipped: [SkippedFile] = []
         var folderMtimes: [String: Double] = [:]
+        var folderCount = 1
         if let m = (try? rootURL.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate {
             folderMtimes[ssdRootFolderPath] = m.timeIntervalSince1970
         }
@@ -1082,6 +1255,7 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
         var lrcByBase: [String: URL] = [:]
 
         var lastReport = Date.distantPast
+        var lastTickReport = Date.distantPast
         for case let fileURL as URL in enumerator {
             let name = fileURL.lastPathComponent
             if name.hasPrefix(".") { continue }
@@ -1097,6 +1271,7 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
                     if values?.isDirectory == true { isDir = true }
                 }
                 if isDir {
+                    folderCount += 1
                     if values == nil {
                         values = try? fileURL.resourceValues(forKeys: [.isSymbolicLinkKey, .contentModificationDateKey])
                     }
@@ -1144,6 +1319,15 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
                         progress(audioURLs.count)
                     }
                 }
+                if let onTick {
+                    let now = Date()
+                    if now.timeIntervalSince(lastTickReport) >= 0.25 {
+                        lastTickReport = now
+                        let dir = relativePath(of: fileURL.deletingLastPathComponent(), rootPath: rootPath)
+                        let folderLabel = dir.isEmpty ? "루트" : dir
+                        onTick(ScanTick(currentFolder: folderLabel, trackCount: audioURLs.count, folderCount: folderCount, skippedCount: skipped.count))
+                    }
+                }
             } else if isLrc {
                 let dir = (rel as NSString).deletingLastPathComponent
                 let base = fileURL.deletingPathExtension().lastPathComponent.trimmingCharacters(in: .whitespaces).lowercased()
@@ -1154,6 +1338,7 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
             }
         }
         progress?(audioURLs.count)
+        onTick?(ScanTick(currentFolder: "", trackCount: audioURLs.count, folderCount: folderCount, skippedCount: skipped.count))
 
         let items: [TrackItem] = audioURLs.map { url in
             let rel = relativePath(of: url, rootPath: rootPath)
@@ -1182,6 +1367,7 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
             }
             return $0.name.localizedStandardCompare($1.name) == .orderedAscending
         }
+        onTick?(ScanTick(currentFolder: "", trackCount: sorted.count, folderCount: folderCount, skippedCount: skipped.count))
         return ScanResult(tracks: sorted, skipped: skipped, folderMtimes: folderMtimes)
     }
 
@@ -1203,7 +1389,8 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
         previousTracks: [CachedTrack],
         previousMtimes: [String: Double],
         previousSkipped: [SkippedFile] = [],
-        progress: ((Int) -> Void)? = nil
+        progress: ((Int) -> Void)? = nil,
+        onTick: ((ScanTick) -> Void)? = nil
     ) -> IncrementalScanResult? {
         let fm = FileManager.default
         let rootPath = rootURL.path
@@ -1233,6 +1420,8 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
         var dirInfos: [DirInfo] = []
         var queue: [(url: URL, folderKey: String)] = [(rootURL, ssdRootFolderPath)]
         var guardCount = 0
+        var visitedFolders = 0
+        var lastTickReport = Date.distantPast
 
         let resourceKeys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey, .isRegularFileKey, .fileSizeKey]
 
@@ -1242,6 +1431,15 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
             if guardCount > 500_000 { break }
             let dirURL = current.url
             let folderKey = current.folderKey
+            visitedFolders += 1
+            if let onTick {
+                let now = Date()
+                if now.timeIntervalSince(lastTickReport) >= 0.2 {
+                    lastTickReport = now
+                    let label = folderKey == ssdRootFolderPath ? "루트" : folderKey
+                    onTick(ScanTick(currentFolder: label, trackCount: 0, folderCount: visitedFolders, skippedCount: skipped.count))
+                }
+            }
             let mtime = (try? dirURL.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate?.timeIntervalSince1970
             let entries: [URL]
             do {
@@ -1380,9 +1578,18 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
                         progress(processedAudio)
                     }
                 }
+                if let onTick {
+                    let now = Date()
+                    if now.timeIntervalSince(lastTickReport) >= 0.25 {
+                        lastTickReport = now
+                        let label = folderKey == ssdRootFolderPath ? "루트" : folderKey
+                        onTick(ScanTick(currentFolder: label, trackCount: processedAudio, folderCount: visitedFolders, skippedCount: skipped.count))
+                    }
+                }
             }
         }
         progress?(processedAudio)
+        onTick?(ScanTick(currentFolder: "", trackCount: processedAudio, folderCount: visitedFolders, skippedCount: skipped.count))
 
         // 수정 시각이 같아 재사용한 폴더의 이전 불량 기록은 그대로 유지한다.
         let reusedSet = Set(reused)
@@ -1401,6 +1608,7 @@ final class AudioPlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate 
             return a.name.localizedStandardCompare(b.name) == .orderedAscending
         }
         let tracks = sortedCached.map { $0.toTrackItem(rootURL: rootURL) }
+        onTick?(ScanTick(currentFolder: "", trackCount: tracks.count, folderCount: visitedFolders, skippedCount: skipped.count))
         return IncrementalScanResult(
             tracks: tracks,
             cachedTracks: sortedCached,

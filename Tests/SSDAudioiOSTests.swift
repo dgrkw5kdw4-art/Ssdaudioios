@@ -737,6 +737,74 @@ final class SSDAudioiOSTests: XCTestCase {
         XCTAssertEqual(AudioPlayerStore.searchFolders(in: tree, query: "jazz", limit: 50).map { $0.path }, ["Jazz"])
     }
 
+    @MainActor
+    func testLibrarySearchOrdersArtistFolderThenArtistTracksBeforeTitleMatches() {
+        let rootURL = URL(fileURLWithPath: "/tmp/SSDAudioSearchOrderSSD", isDirectory: true)
+        let rootPath = rootURL.path
+        let tracks: [TrackItem] = [
+            makeArtistTrack(relativePath: "BTS/앨범1/봄날.mp3", folderPath: "BTS/앨범1", rootPath: rootPath, artist: "BTS"),
+            makeArtistTrack(relativePath: "BTS/앨범1/Dynamite.mp3", folderPath: "BTS/앨범1", rootPath: rootPath, artist: "BTS"),
+            makeArtistTrack(relativePath: "기타/bts 커버 모음.mp3", folderPath: "기타", rootPath: rootPath, artist: "다른가수"),
+            makeArtistTrack(relativePath: "기타/평범한 곡.mp3", folderPath: "기타", rootPath: rootPath, artist: nil)
+        ]
+        let byFolder = AudioPlayerStore.groupTracksByFolder(tracks)
+        let tree = AudioPlayerStore.buildFolderTree(tracksByFolder: byFolder)
+        let store = AudioPlayerStore()
+        store.applyTracks(tracks, byFolder: byFolder, tree: tree)
+        let summaries = store.artistSummaries
+
+        let result = AudioPlayerStore.searchLibrary(
+            tracks: tracks,
+            artists: summaries,
+            folderTree: tree,
+            query: "bts"
+        )
+
+        // ① 가수 폴더: 가수 요약 + 가수 폴더 노드가 먼저 잡힌다.
+        XCTAssertEqual(result.artists.map { $0.name }, ["BTS"])
+        XCTAssertEqual(result.folders.map { $0.path }, ["BTS", "BTS/앨범1"])
+        XCTAssertGreaterThan(result.artistFolderCount, 0)
+
+        // ② 가수 곡: 아티스트 일치 곡이 제목 일치 곡보다 앞에 온다.
+        XCTAssertEqual(result.artistTracks.map { $0.id }, ["BTS/앨범1/봄날.mp3", "BTS/앨범1/Dynamite.mp3"])
+        XCTAssertEqual(result.titleTracks.map { $0.id }, ["기타/bts 커버 모음.mp3"])
+        XCTAssertEqual(
+            result.tracks.map { $0.id },
+            ["BTS/앨범1/봄날.mp3", "BTS/앨범1/Dynamite.mp3", "기타/bts 커버 모음.mp3"]
+        )
+
+        // 빈 검색어 / limit 절단
+        XCTAssertTrue(AudioPlayerStore.searchLibrary(tracks: tracks, artists: summaries, folderTree: tree, query: "   ").tracks.isEmpty)
+        let limited = AudioPlayerStore.searchLibrary(tracks: tracks, artists: summaries, folderTree: tree, query: "bts", trackLimit: 1)
+        XCTAssertEqual(limited.tracks.count, 1)
+        XCTAssertTrue(limited.truncated)
+    }
+
+    func testScanFolderDetailedEmitsProgressTicksWithFolderAndTrackCounts() throws {
+        let root = try makeTempDirectory(prefix: "ScanTick")
+        defer { try? FileManager.default.removeItem(at: root) }
+        try writeDummyFile("ArtistA/one.mp3", in: root)
+        try writeDummyFile("ArtistA/two.mp3", in: root)
+        try writeDummyFile("ArtistB/three.mp3", in: root)
+
+        var ticks: [ScanTick] = []
+        let scanned = AudioPlayerStore.scanFolderDetailed(
+            rootURL: root,
+            audioExts: supportedAudioExts,
+            progress: nil,
+            onTick: { ticks.append($0) }
+        )
+        XCTAssertNotNil(scanned)
+        XCTAssertEqual(scanned?.tracks.count, 3)
+        XCTAssertFalse(ticks.isEmpty)
+        // 마지막 틱은 최종 곡 수와 폴더 수(루트 + ArtistA + ArtistB)를 담는다.
+        XCTAssertEqual(ticks.last?.trackCount, 3)
+        XCTAssertEqual(ticks.last?.folderCount, 3)
+        XCTAssertEqual(ticks.last?.skippedCount, 0)
+        // 중간 틱에는 현재 탐색 중인 폴더명이 들어간다.
+        XCTAssertTrue(ticks.contains { !$0.currentFolder.isEmpty && $0.trackCount > 0 })
+    }
+
     func testCachedTrackArtistBackwardCompatibility() throws {
         // artist / artistChecked / skippedFiles 키가 없는 기존 캐시 JSON
         let legacy = """

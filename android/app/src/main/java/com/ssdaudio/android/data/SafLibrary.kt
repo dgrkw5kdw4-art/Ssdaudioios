@@ -1,5 +1,7 @@
 package com.ssdaudio.android.data
 
+import com.ssdaudio.android.core.ScanTick
+
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
@@ -353,7 +355,7 @@ class SafLibrary(private val context: Context) {
         treeUri: Uri,
         audioExts: Set<String> = DEFAULT_AUDIO_EXTS,
         isCancelled: () -> Boolean = { false },
-        progress: (Int) -> Unit = {}
+        progress: (ScanTick) -> Unit = {}
     ): ScanOutcome? {
         val rootDocId = runCatching { rootDocumentId(treeUri) }.getOrNull() ?: return null
         val files = ArrayList<ScannedFile>()
@@ -367,6 +369,7 @@ class SafLibrary(private val context: Context) {
         queryDocumentLastModified(treeUri, rootDocId)?.let { folderMtimes[SSD_ROOT_FOLDER_PATH] = it }
 
         var audioFound = 0
+        var foldersVisited = 0
         var lastProgressAt = 0L
 
         try {
@@ -374,23 +377,30 @@ class SafLibrary(private val context: Context) {
                 if (isCancelled()) return null
                 val (parentDocId, parentRel) = stack.removeLast()
                 val isRootDir = parentRel.isEmpty()
+                val folderLabel = if (isRootDir) "루트" else parentRel
                 if (!isRootDir) {
                     dirMtimeByRel[parentRel]?.let { folderMtimes[parentRel] = it }
                 }
+                foldersVisited++
+                lastProgressAt = System.currentTimeMillis()
+                progress(ScanTick(folderLabel, audioFound, foldersVisited, skipped.size))
                 val children = try {
                     queryChildren(treeUri, parentDocId)
                 } catch (e: SecurityException) {
                     if (isRootDir) return null
                     skipped.add(SkippedFile(parentRel, "파일 접근 불가"))
+                    progress(ScanTick(folderLabel, audioFound, foldersVisited, skipped.size))
                     continue
                 } catch (e: Exception) {
                     if (isRootDir) return null
                     skipped.add(SkippedFile(parentRel, "파일 접근 불가"))
+                    progress(ScanTick(folderLabel, audioFound, foldersVisited, skipped.size))
                     continue
                 }
                 if (children == null) {
                     if (isRootDir) return null
                     skipped.add(SkippedFile(parentRel, "파일 접근 불가"))
+                    progress(ScanTick(folderLabel, audioFound, foldersVisited, skipped.size))
                     continue
                 }
                 for (child in children) {
@@ -410,9 +420,9 @@ class SafLibrary(private val context: Context) {
                     if (ext in audioExts) {
                         audioFound++
                         val now = System.currentTimeMillis()
-                        if (now - lastProgressAt >= 500L) {
+                        if (now - lastProgressAt >= 250L) {
                             lastProgressAt = now
-                            progress(audioFound)
+                            progress(ScanTick(folderLabel, audioFound, foldersVisited, skipped.size))
                         }
                     }
                 }
@@ -423,13 +433,15 @@ class SafLibrary(private val context: Context) {
             return null
         }
         if (isCancelled()) return null
-        progress(audioFound)
+        progress(ScanTick("", audioFound, foldersVisited, skipped.size))
 
         val outcome = ScanBuilder.build(
             files = files,
             audioExts = audioExts,
             uriFor = { docId -> buildDocumentUri(treeUri, docId).toString() }
         )
+        val totalSkipped = skipped.size + outcome.skipped.size
+        progress(ScanTick("", outcome.tracks.size, foldersVisited, totalSkipped))
         return outcome.copy(
             skipped = skipped + outcome.skipped,
             folderMtimes = folderMtimes
@@ -446,7 +458,7 @@ class SafLibrary(private val context: Context) {
         audioExts: Set<String> = DEFAULT_AUDIO_EXTS,
         previousCache: LibraryIndexCache,
         isCancelled: () -> Boolean = { false },
-        progress: (Int) -> Unit = {}
+        progress: (ScanTick) -> Unit = {}
     ): IncrementalScanBuilder.Result? {
         val rootDocId = runCatching { rootDocumentId(treeUri) }.getOrNull() ?: return null
         val rootMtime = queryDocumentLastModified(treeUri, rootDocId)
@@ -457,6 +469,8 @@ class SafLibrary(private val context: Context) {
         stack.add(Pair(rootDocId, ""))
         visitedDirs.add(rootDocId)
         var audioFound = 0
+        var foldersVisited = 0
+        var skippedErrors = 0
         var lastProgressAt = 0L
 
         while (stack.isNotEmpty()) {
@@ -464,20 +478,27 @@ class SafLibrary(private val context: Context) {
             val (parentDocId, parentRel) = stack.removeLast()
             val isRootDir = parentRel.isEmpty()
             val folderKey = if (isRootDir) SSD_ROOT_FOLDER_PATH else parentRel
+            val folderLabel = if (isRootDir) "루트" else parentRel
             val mtime = if (isRootDir) rootMtime else dirMtimeByRel[parentRel]
+            foldersVisited++
+            lastProgressAt = System.currentTimeMillis()
+            progress(ScanTick(folderLabel, audioFound, foldersVisited, skippedErrors))
             val children = try {
                 queryChildren(treeUri, parentDocId)
             } catch (e: SecurityException) {
                 if (isRootDir) return null
+                skippedErrors++
                 folders.add(IncrementalScanBuilder.FolderScan(folderKey, mtime, emptyList(), "파일 접근 불가"))
                 continue
             } catch (e: Exception) {
                 if (isRootDir) return null
+                skippedErrors++
                 folders.add(IncrementalScanBuilder.FolderScan(folderKey, mtime, emptyList(), "파일 접근 불가"))
                 continue
             }
             if (children == null) {
                 if (isRootDir) return null
+                skippedErrors++
                 folders.add(IncrementalScanBuilder.FolderScan(folderKey, mtime, emptyList(), "파일 접근 불가"))
                 continue
             }
@@ -498,22 +519,24 @@ class SafLibrary(private val context: Context) {
                 if (ext in audioExts) {
                     audioFound++
                     val now = System.currentTimeMillis()
-                    if (now - lastProgressAt >= 500L) {
+                    if (now - lastProgressAt >= 250L) {
                         lastProgressAt = now
-                        progress(audioFound)
+                        progress(ScanTick(folderLabel, audioFound, foldersVisited, skippedErrors))
                     }
                 }
             }
             folders.add(IncrementalScanBuilder.FolderScan(folderKey, mtime, files))
         }
         if (isCancelled()) return null
-        progress(audioFound)
-        return IncrementalScanBuilder.build(
+        progress(ScanTick("", audioFound, foldersVisited, skippedErrors))
+        val result = IncrementalScanBuilder.build(
             folders = folders,
             audioExts = audioExts,
             previousCache = previousCache,
             uriFor = { docId -> buildDocumentUri(treeUri, docId).toString() }
         )
+        progress(ScanTick("", result.tracks.size, foldersVisited, result.skipped.size))
+        return result
     }
 
     private data class ChildEntry(
