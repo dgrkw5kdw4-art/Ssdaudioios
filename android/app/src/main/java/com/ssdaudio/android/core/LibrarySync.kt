@@ -50,7 +50,7 @@ object LibrarySync {
         if (text.isNullOrBlank()) return null
         return try {
             json.decodeFromString<SSDLibraryFile>(text)
-        } catch (e: Exception) {
+        } catch (t: Throwable) {
             null
         }
     }

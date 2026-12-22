@@ -19,7 +19,11 @@ import com.ssdaudio.android.core.ScannedFile
 import com.ssdaudio.android.core.ScanOutcome
 import com.ssdaudio.android.core.SkippedFile
 import com.ssdaudio.android.core.TrackItem
+import java.io.BufferedWriter
 import java.io.File
+import java.io.FileOutputStream
+import java.io.OutputStreamWriter
+import java.io.Writer
 
 /** 메타데이터 태그 읽기 결과. [failed] 는 파일 손상·접근 오류로 읽기 자체가 실패한 경우 */
 data class TagReadResult(
@@ -132,9 +136,17 @@ class SafLibrary(private val context: Context) {
 
     /**
      * SSD 루트의 [displayName] 텍스트 파일을 갱신한다. 없으면 새로 만든다.
-     * 읽기 전용 SSD·권한 없음 등으로 쓸 수 없으면 예외 없이 false 를 돌려준다.
+     * 읽기 전용 SSD·권한 없음·USB 분리·용량 부족 등 어떤 실패에도 예외 없이 false 를 돌려준다.
      */
-    fun writeRootTextFile(treeUri: Uri, displayName: String, content: String): Boolean = try {
+    fun writeRootTextFile(treeUri: Uri, displayName: String, content: String): Boolean =
+        writeRootJsonFile(treeUri, displayName) { writer -> writer.write(content) }
+
+    /**
+     * SSD 루트의 JSON 파일을 [write] 로 흘려 쓴다. (문자열 전체를 메모리에 만들지 않음)
+     * 쓰기 권한 없음(SecurityException), 생성 실패(null), USB 분리(IOException),
+     * 메모리 부족(OOM)까지 모두 false 로 돌려줘 스캔 완료 직후 앱이 꺼지는 일을 막는다.
+     */
+    fun writeRootJsonFile(treeUri: Uri, displayName: String, write: (Writer) -> Unit): Boolean = try {
         val rootDocId = rootDocumentId(treeUri)
         var docId = findRootChildDocId(treeUri, displayName)
         if (docId == null) {
@@ -148,30 +160,35 @@ class SafLibrary(private val context: Context) {
             docId = DocumentsContract.getDocumentId(created)
         }
         val docUri = buildDocumentUri(treeUri, docId)
-        val bytes = content.toByteArray(Charsets.UTF_8)
         var written = false
         try {
-            val stream = context.contentResolver.openOutputStream(docUri, "wt")
-            if (stream != null) {
-                stream.use { it.write(bytes) }
+            context.contentResolver.openOutputStream(docUri, "wt")?.use { raw ->
+                val w = BufferedWriter(OutputStreamWriter(raw, Charsets.UTF_8), 64 * 1024)
+                write(w)
+                w.flush()
                 written = true
             }
         } catch (e: Exception) {
             written = false
+        } catch (e: OutOfMemoryError) {
+            written = false
         }
         if (!written) {
             try {
-                val stream = context.contentResolver.openOutputStream(docUri, "w")
-                if (stream != null) {
-                    stream.use { it.write(bytes) }
+                context.contentResolver.openOutputStream(docUri, "w")?.use { raw ->
+                    val w = BufferedWriter(OutputStreamWriter(raw, Charsets.UTF_8), 64 * 1024)
+                    write(w)
+                    w.flush()
                     written = true
                 }
             } catch (e: Exception) {
                 written = false
+            } catch (e: OutOfMemoryError) {
+                written = false
             }
         }
         written
-    } catch (e: Exception) {
+    } catch (t: Throwable) {
         false
     }
 
@@ -219,17 +236,24 @@ class SafLibrary(private val context: Context) {
         if (sameTree || sameDoc) cache else null
     }.getOrNull()
 
-    fun saveCache(cache: LibraryIndexCache) {
-        runCatching {
-            val file = indexCacheFile()
-            val tmp = File(file.parentFile, file.name + ".tmp")
-            tmp.writeText(IndexCacheCodec.encode(cache), Charsets.UTF_8)
-            if (!tmp.renameTo(file)) {
-                file.delete()
-                tmp.renameTo(file)
-            }
+    /**
+     * 로컬 인덱스 캐시를 임시 파일에 스트리밍으로 기록한 뒤 원자적으로 교체한다.
+     * 수십만 곡에서 문자열 encode 로 인한 OOM 이 나지 않도록 BufferedWriter 로 흘려 쓰고,
+     * 실패(IOException·OOM 등)해도 앱이 꺼지지 않게 조용히 넘긴다. 성공 여부를 반환한다.
+     */
+    fun saveCache(cache: LibraryIndexCache): Boolean = runCatching {
+        val file = indexCacheFile()
+        val tmp = File(file.parentFile, file.name + ".tmp")
+        BufferedWriter(
+            OutputStreamWriter(FileOutputStream(tmp), Charsets.UTF_8),
+            64 * 1024
+        ).use { writer -> IndexCacheCodec.writeTo(writer, cache) }
+        if (!tmp.renameTo(file)) {
+            file.delete()
+            tmp.renameTo(file)
         }
-    }
+        true
+    }.getOrDefault(false)
 
     /** 캐시의 상대 경로 + 문서 ID 로 재스캔 없이 TrackItem 목록을 즉시 복원한다.
      *  SSDAudio_index.json 에서 복원한 캐시처럼 docId 가 비어 있으면 uri 를 비워 두고,
@@ -420,7 +444,7 @@ class SafLibrary(private val context: Context) {
                     if (ext in audioExts) {
                         audioFound++
                         val now = System.currentTimeMillis()
-                        if (now - lastProgressAt >= 250L) {
+                        if (now - lastProgressAt >= PROGRESS_THROTTLE_MS) {
                             lastProgressAt = now
                             progress(ScanTick(folderLabel, audioFound, foldersVisited, skipped.size))
                         }
@@ -472,6 +496,8 @@ class SafLibrary(private val context: Context) {
         var foldersVisited = 0
         var skippedErrors = 0
         var lastProgressAt = 0L
+        // 증분 재스캔은 이전 캐시의 폴더 수로 전체 폴더 수를 미리 알 수 있다.
+        val knownTotalFolders = previousCache.folderMtimes.keys.size
 
         while (stack.isNotEmpty()) {
             if (isCancelled()) return null
@@ -482,7 +508,7 @@ class SafLibrary(private val context: Context) {
             val mtime = if (isRootDir) rootMtime else dirMtimeByRel[parentRel]
             foldersVisited++
             lastProgressAt = System.currentTimeMillis()
-            progress(ScanTick(folderLabel, audioFound, foldersVisited, skippedErrors))
+            progress(ScanTick(folderLabel, audioFound, foldersVisited, skippedErrors, knownTotalFolders))
             val children = try {
                 queryChildren(treeUri, parentDocId)
             } catch (e: SecurityException) {
@@ -519,23 +545,23 @@ class SafLibrary(private val context: Context) {
                 if (ext in audioExts) {
                     audioFound++
                     val now = System.currentTimeMillis()
-                    if (now - lastProgressAt >= 250L) {
+                    if (now - lastProgressAt >= PROGRESS_THROTTLE_MS) {
                         lastProgressAt = now
-                        progress(ScanTick(folderLabel, audioFound, foldersVisited, skippedErrors))
+                        progress(ScanTick(folderLabel, audioFound, foldersVisited, skippedErrors, knownTotalFolders))
                     }
                 }
             }
             folders.add(IncrementalScanBuilder.FolderScan(folderKey, mtime, files))
         }
         if (isCancelled()) return null
-        progress(ScanTick("", audioFound, foldersVisited, skippedErrors))
+        progress(ScanTick("", audioFound, foldersVisited, skippedErrors, knownTotalFolders))
         val result = IncrementalScanBuilder.build(
             folders = folders,
             audioExts = audioExts,
             previousCache = previousCache,
             uriFor = { docId -> buildDocumentUri(treeUri, docId).toString() }
         )
-        progress(ScanTick("", result.tracks.size, foldersVisited, result.skipped.size))
+        progress(ScanTick("", result.tracks.size, foldersVisited, result.skipped.size, knownTotalFolders))
         return result
     }
 
@@ -580,6 +606,8 @@ class SafLibrary(private val context: Context) {
         private const val KEY_TREE_URI = "ssd_tree_uri_v1"
         private const val INDEX_DIR_NAME = "SSDAudioIndex"
         private const val INDEX_FILE_NAME = "library_index_v1.json"
+        /** 스캔 중 진행 틱 최소 간격(ms) — 100~200ms 사이로 UI 프리징 없이 실시간 곡 수를 갱신 */
+        private const val PROGRESS_THROTTLE_MS = 120L
         private const val MAX_RESOLVED_PATH_CACHE = 300_000
         private const val MAX_RESOLVED_FOLDER_CACHE = 20_000
 

@@ -22,16 +22,20 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -158,8 +162,8 @@ fun AppRoot(vm: PlayerViewModel) {
                 }
                 Box(Modifier.fillMaxSize()) {
                     when (selectedTab) {
-                        0 -> FoldersTab(vm, onAddToPlaylist = { playlistTargetTrack = it })
-                        1 -> LyricsTab(vm)
+                        0 -> FoldersTab(vm, onAddToPlaylist = { playlistTargetTrack = it }, onConnectFolder = { folderPicker.launch(null) })
+                        1 -> LyricsTab(vm, onConnectFolder = { folderPicker.launch(null) })
                         else -> LibraryTab(vm, onAddToPlaylist = { playlistTargetTrack = it })
                     }
                 }
@@ -181,129 +185,24 @@ fun AppRoot(vm: PlayerViewModel) {
 }
 
 /**
- * 상단 스캔 진행 배너.
- * - 스캔·재스캔 중: "스캔 중… 현재 N곡 확인 (폴더 M개 · 불량 K개)" + 현재 탐색 중인 폴더명 + 인디케이터
- * - 완료 후: 총 스캔 곡수 · 폴더수 · 불량 파일 건수를 한눈에 요약
+ * 상단 스캔 진행 영역.
+ * - 스캔·재스캔 중: 전체 가로 폭 배너에 큰 골드 곡 수·폴더 수·현재 폴더·진행 바·경과 시간
+ * - 완료 후: 총 곡수·폴더수 요약 배너 (10초 뒤 자동 닫힘, X로 바로 닫기)
+ * - 실패: 오류 안내
  */
 @Composable
 private fun ScanStatusBanner(vm: PlayerViewModel) {
     val progress = vm.scanProgress
     val active = vm.isScanning || progress.isActive
     when {
-        active -> {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(
-                        Brush.verticalGradient(
-                            listOf(Color(0xFF2C2514), Color(0xFF1B1811))
-                        )
-                    )
-                    .padding(horizontal = 12.dp, vertical = 8.dp)
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(15.dp),
-                        strokeWidth = 2.dp,
-                        color = GoldBright
-                    )
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        text = "스캔 중… 현재 ${progress.trackCount}곡 확인",
-                        color = GoldBright,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.weight(1f)
-                    )
-                    if (progress.incremental) {
-                        Text(
-                            text = "증분 재스캔",
-                            fontSize = 10.sp,
-                            color = GoldBright,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(4.dp))
-                                .background(BadgeGoldDim)
-                                .padding(horizontal = 5.dp, vertical = 2.dp)
-                        )
-                    }
-                }
-                Spacer(Modifier.height(3.dp))
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        text = "폴더 ${progress.folderCount}개 · 불량 ${progress.skippedCount}개",
-                        color = HifiSilver,
-                        fontSize = 11.sp
-                    )
-                    if (progress.currentFolder.isNotBlank()) {
-                        Spacer(Modifier.width(8.dp))
-                        Text(
-                            text = "지금: ${progress.currentFolder}",
-                            color = HifiMuted,
-                            fontSize = 11.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
-                }
-                Spacer(Modifier.height(6.dp))
-                LinearProgressIndicator(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(2.dp),
-                    color = ChampagneGold,
-                    trackColor = HifiBorder
-                )
-            }
-            GoldHairline(Modifier.fillMaxWidth())
-        }
-
-        progress.phase == ScanPhase.FINISHED -> {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(
-                        Brush.verticalGradient(
-                            listOf(Color(0xFF1F2126), Color(0xFF17181B))
-                        )
-                    )
-                    .padding(horizontal = 12.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Box(
-                    Modifier
-                        .size(6.dp)
-                        .clip(CircleShape)
-                        .background(GoldBright)
-                )
-                Spacer(Modifier.width(8.dp))
-                Text(
-                    text = if (progress.incremental) "재스캔 완료" else "스캔 완료",
-                    fontSize = 11.sp,
-                    color = ChampagneSoft,
-                    fontWeight = FontWeight.SemiBold
-                )
-                Spacer(Modifier.width(8.dp))
-                Text(
-                    text = "총 ${progress.trackCount}곡 · 폴더 ${progress.folderCount}개 · 불량 ${progress.skippedCount}건",
-                    fontSize = 11.sp,
-                    color = HifiIvory,
-                    fontWeight = FontWeight.Medium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f)
-                )
-            }
-            GoldHairline(Modifier.fillMaxWidth())
-        }
-
+        active -> ScanLiveBanner(progress)
+        progress.phase == ScanPhase.FINISHED -> ScanFinishedBanner(progress)
         progress.phase == ScanPhase.FAILED -> {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(Color(0xFF2A1C1C))
-                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                    .padding(horizontal = 14.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
@@ -318,54 +217,61 @@ private fun ScanStatusBanner(vm: PlayerViewModel) {
     }
 }
 
-/** 브러시드 건메탈 탭 스트립 (선택 탭은 골드 아이콘 + 골드 언더라인) */
+/** 브러시드 메탈 랙 패널 탭 스트립 (선택 탭은 골드 아이콘 + 골드 언더라인) */
 @Composable
 private fun HifiTabStrip(
     tabs: List<MainTab>,
     selectedIndex: Int,
     onSelect: (Int) -> Unit
 ) {
-    Row(
+    Column(
         modifier = Modifier
             .fillMaxWidth()
             .background(
-                Brush.verticalGradient(listOf(Color(0xFF1E2025), Color(0xFF15161A)))
+                Brush.verticalGradient(listOf(Color(0xFF262930), Color(0xFF1B1D22), Color(0xFF131418)))
             )
     ) {
-        tabs.forEachIndexed { index, tab ->
-            val isSelected = index == selectedIndex
-            Column(
-                modifier = Modifier
-                    .weight(1f)
-                    .clickable { onSelect(index) }
-                    .padding(top = 8.dp),
-                horizontalAlignment = Alignment.CenterHorizontally
-            ) {
-                Icon(
-                    imageVector = tab.icon,
-                    contentDescription = tab.title,
-                    tint = if (isSelected) ChampagneGold else HifiMuted,
-                    modifier = Modifier.size(20.dp)
-                )
-                Spacer(Modifier.height(3.dp))
-                Text(
-                    text = tab.title,
-                    fontSize = 11.sp,
-                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
-                    color = if (isSelected) ChampagneGold else HifiMuted,
-                    letterSpacing = 0.6.sp
-                )
-                Spacer(Modifier.height(6.dp))
-                if (isSelected) {
-                    Box(
-                        Modifier
-                            .width(34.dp)
-                            .height(2.dp)
-                            .clip(RoundedCornerShape(1.dp))
-                            .background(GoldButtonBrush)
+        GoldHairline(Modifier.fillMaxWidth().padding(horizontal = 10.dp))
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 6.dp, vertical = 2.dp)
+        ) {
+            tabs.forEachIndexed { index, tab ->
+                val isSelected = index == selectedIndex
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clickable { onSelect(index) }
+                        .padding(top = 7.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Icon(
+                        imageVector = tab.icon,
+                        contentDescription = tab.title,
+                        tint = if (isSelected) ChampagneGold else HifiMuted,
+                        modifier = Modifier.size(20.dp)
                     )
-                } else {
-                    Spacer(Modifier.height(2.dp))
+                    Spacer(Modifier.height(3.dp))
+                    Text(
+                        text = tab.title,
+                        fontSize = 11.sp,
+                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
+                        color = if (isSelected) ChampagneGold else HifiMuted,
+                        letterSpacing = 0.6.sp
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    if (isSelected) {
+                        Box(
+                            Modifier
+                                .width(34.dp)
+                                .height(2.dp)
+                                .clip(RoundedCornerShape(1.dp))
+                                .background(GoldButtonBrush)
+                        )
+                    } else {
+                        Spacer(Modifier.height(2.dp))
+                    }
                 }
             }
         }
@@ -379,111 +285,132 @@ private fun TopStatusBar(
     onShowSkippedFiles: () -> Unit,
     onOpenDriveMode: () -> Unit
 ) {
+    val shortStatus = com.ssdaudio.android.core.ScanProgressFormat.headerStatus(
+        rootName = vm.connectedRootName,
+        scanning = vm.isScanning,
+        progress = vm.scanProgress,
+        statusMessage = vm.statusMessage
+    )
+    val connected = vm.connectedRootName != null && !vm.isScanning &&
+        !vm.statusMessage.contains("연결되지 않았")
+    var menuOpen by remember { mutableStateOf(false) }
     Surface(color = Color.Transparent) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(
                     Brush.verticalGradient(
-                        listOf(Color(0xFF24262B), Color(0xFF1A1B1F))
+                        listOf(Color(0xFF34373E), Color(0xFF23262B), Color(0xFF17191D))
                     )
                 )
         ) {
+            // 상단 브러시드 메탈 하이라이트
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .height(1.dp)
+                    .background(
+                        Brush.horizontalGradient(
+                            listOf(Color.Transparent, ChampagneSoft.copy(alpha = 0.4f), Color.Transparent)
+                        )
+                    )
+            )
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .statusBarsPadding()
-                    .padding(start = 12.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
+                    .padding(start = 10.dp, end = 6.dp, top = 7.dp, bottom = 7.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column(Modifier.weight(1f)) {
-                    Row(verticalAlignment = Alignment.Bottom) {
-                        Text(
-                            "SSD AUDIO",
-                            fontSize = 16.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = ChampagneGold,
-                            letterSpacing = 2.sp
-                        )
-                        Spacer(Modifier.width(6.dp))
-                        Text(
-                            "HI-RES",
-                            fontSize = 8.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = HifiMuted,
-                            letterSpacing = 1.4.sp,
-                            modifier = Modifier.padding(bottom = 2.dp)
-                        )
-                    }
+                StatusLed(
+                    connected = connected,
+                    scanning = vm.isScanning,
+                    size = 9,
+                    amberWhenConnected = true
+                )
+                Spacer(Modifier.width(4.dp))
+                Column(Modifier.weight(1f).padding(end = 6.dp)) {
                     Text(
-                        vm.statusMessage,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = HifiMuted,
+                        "SSD Audio",
+                        fontSize = 20.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = ChampagneGold,
+                        letterSpacing = 0.4.sp,
                         maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                        softWrap = false
                     )
-                }
-                if (vm.isScanning) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(15.dp),
-                        strokeWidth = 2.dp,
-                        color = ChampagneGold
-                    )
-                    Spacer(Modifier.width(4.dp))
-                }
-                if (vm.skippedFiles.isNotEmpty()) {
-                    TextButton(
-                        onClick = onShowSkippedFiles,
-                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
-                        modifier = Modifier.height(32.dp)
-                    ) {
-                        Icon(
-                            Icons.Filled.Warning,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.error,
-                            modifier = Modifier.size(14.dp)
-                        )
-                        Spacer(Modifier.width(2.dp))
-                        Text(
-                            "${vm.skippedFiles.size}",
-                            color = MaterialTheme.colorScheme.error,
-                            fontSize = 11.sp
-                        )
-                    }
-                }
-                IconButton(
-                    onClick = onOpenDriveMode,
-                    modifier = Modifier.size(32.dp)
-                ) {
-                    Text("🚗", fontSize = 15.sp)
-                }
-                IconButton(
-                    onClick = { vm.reconnectSSD() },
-                    enabled = !vm.isScanning,
-                    modifier = Modifier.size(32.dp)
-                ) {
-                    Icon(
-                        Icons.Filled.Refresh,
-                        contentDescription = "재연결",
-                        tint = ChampagneSoft,
-                        modifier = Modifier.size(19.dp)
+                    Text(
+                        shortStatus,
+                        fontSize = 11.sp,
+                        color = HifiSilver,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        softWrap = false
                     )
                 }
                 HifiMetalButton(
                     onClick = { vm.rescanSSD() },
                     enabled = vm.connectedRootName != null && !vm.isScanning,
-                    height = 30.dp,
-                    horizontalPadding = 9.dp,
-                    modifier = Modifier.padding(end = 4.dp)
+                    height = 32.dp,
+                    horizontalPadding = 12.dp
                 ) {
-                    Text("재스캔", fontSize = 11.sp, color = ChampagneSoft)
+                    Text("재스캔", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = HifiIvory)
                 }
+                Spacer(Modifier.width(6.dp))
                 HifiGoldButton(
                     onClick = onConnectFolder,
-                    height = 30.dp,
-                    horizontalPadding = 10.dp
+                    height = 32.dp,
+                    horizontalPadding = 12.dp
                 ) {
-                    Text("폴더 연결", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = GoldInk)
+                    Text("폴더 연결", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = GoldInk)
+                }
+                Box {
+                    IconButton(
+                        onClick = { menuOpen = true },
+                        modifier = Modifier.size(28.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.MoreVert,
+                            contentDescription = "더보기",
+                            tint = HifiMuted,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                    DropdownMenu(
+                        expanded = menuOpen,
+                        onDismissRequest = { menuOpen = false }
+                    ) {
+                        DropdownMenuItem(
+                            text = { Text("드라이브 모드", color = HifiIvory, fontSize = 13.sp) },
+                            onClick = {
+                                menuOpen = false
+                                onOpenDriveMode()
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("SSD 재연결", color = HifiIvory, fontSize = 13.sp) },
+                            enabled = !vm.isScanning,
+                            onClick = {
+                                menuOpen = false
+                                vm.reconnectSSD()
+                            }
+                        )
+                        if (vm.skippedFiles.isNotEmpty()) {
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        "불량 파일 ${vm.skippedFiles.size}건 보기",
+                                        color = RoseGold,
+                                        fontSize = 13.sp
+                                    )
+                                },
+                                onClick = {
+                                    menuOpen = false
+                                    onShowSkippedFiles()
+                                }
+                            )
+                        }
+                    }
                 }
             }
             GoldHairline(Modifier.fillMaxWidth())
@@ -577,7 +504,7 @@ private fun SkippedFilesSheet(vm: PlayerViewModel, onDismiss: () -> Unit) {
             )
             Spacer(Modifier.height(8.dp))
             LazyColumn(Modifier.fillMaxWidth()) {
-                items(vm.skippedFiles, key = { it.path }) { file ->
+                itemsIndexed(vm.skippedFiles, key = { index, file -> "$index:${file.path}" }) { _, file ->
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()

@@ -26,6 +26,7 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -408,7 +409,7 @@ fun LibraryCleanupSheet(vm: PlayerViewModel, onDismiss: () -> Unit) {
                 )
             } else {
                 LazyColumn(Modifier.fillMaxWidth()) {
-                    items(result.duplicateGroups, key = { it.normalizedTitle }) { group ->
+                    itemsIndexed(result.duplicateGroups, key = { index, group -> "$index:${group.normalizedTitle}" }) { _, group ->
                         DuplicateGroupCard(
                             group = group,
                             expanded = expandedKey == group.normalizedTitle,

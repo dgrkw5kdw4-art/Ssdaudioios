@@ -64,7 +64,11 @@ private const val FOLDER_SEARCH_LIMIT = 50
 private val EmptySearchResult = LibrarySearch.Result(emptyList(), emptyList(), emptyList(), emptyList())
 
 @Composable
-fun FoldersTab(vm: PlayerViewModel, onAddToPlaylist: (TrackItem) -> Unit) {
+fun FoldersTab(
+    vm: PlayerViewModel,
+    onAddToPlaylist: (TrackItem) -> Unit,
+    onConnectFolder: () -> Unit = {}
+) {
     var folderPaths by remember { mutableStateOf<List<String>>(emptyList()) }
     var searchText by rememberSaveable { mutableStateOf("") }
     var searchResult by remember { mutableStateOf(EmptySearchResult) }
@@ -201,7 +205,8 @@ fun FoldersTab(vm: PlayerViewModel, onAddToPlaylist: (TrackItem) -> Unit) {
                 vm = vm,
                 onOpenFolder = { folderPaths = folderPaths + it.path },
                 onOpenArtists = { showArtistList = true },
-                onAddToPlaylist = onAddToPlaylist
+                onAddToPlaylist = onAddToPlaylist,
+                onConnectFolder = onConnectFolder
             )
         }
     }
@@ -560,7 +565,8 @@ private fun FolderRoot(
     vm: PlayerViewModel,
     onOpenFolder: (FolderNode) -> Unit,
     onOpenArtists: () -> Unit,
-    onAddToPlaylist: (TrackItem) -> Unit
+    onAddToPlaylist: (TrackItem) -> Unit,
+    onConnectFolder: () -> Unit
 ) {
     val rootTracks = vm.tracksByFolder[SSD_ROOT_FOLDER_PATH].orEmpty()
     val artistCount = remember(vm.libraryVersion, vm.artistVersion) { vm.artistSummaries().size }
@@ -570,15 +576,13 @@ private fun FolderRoot(
         contentPadding = PaddingValues(bottom = 16.dp)
     ) {
         if (vm.tracks.isEmpty()) {
-            item(key = "empty-guide") {
-                Text(
-                    text = "오른쪽 위 '폴더 연결' 버튼으로 최초 1회 SSD 음악 폴더를 선택하세요.\n다음 실행부터는 자동으로 연결됩니다.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 24.dp)
-                )
+            item(key = "empty-deck") {
+                ScanDeckCard(vm = vm, onConnectFolder = onConnectFolder)
             }
         } else {
+            item(key = "ssd-summary") {
+                SsdSummaryBar(vm)
+            }
             item(key = "summary") {
                 LibraryStatsPlate(vm)
             }

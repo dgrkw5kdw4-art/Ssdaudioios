@@ -41,15 +41,21 @@ import com.ssdaudio.android.player.PlayerViewModel
 import java.util.Locale
 
 @Composable
-fun LyricsTab(vm: PlayerViewModel) {
+fun LyricsTab(vm: PlayerViewModel, onConnectFolder: () -> Unit = {}) {
     val track = vm.currentTrack
     if (track == null) {
-        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            Text(
-                "곡을 재생하면 싱크 가사가 표시됩니다.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
+        if (vm.tracks.isEmpty()) {
+            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
+                ScanDeckCard(vm = vm, onConnectFolder = onConnectFolder)
+            }
+        } else {
+            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Text(
+                    "곡을 재생하면 싱크 가사가 표시됩니다.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
         }
         return
     }

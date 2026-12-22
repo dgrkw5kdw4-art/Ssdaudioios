@@ -3,6 +3,8 @@ package com.ssdaudio.android.core
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import java.io.StringWriter
+import java.io.Writer
 
 /**
  * SSD 루트에 저장하는 공용 라이브러리 인덱스 `SSDAudio_index.json` 의 스키마.
@@ -64,13 +66,127 @@ object SsdIndexSync {
         explicitNulls = false
     }
 
-    fun encode(file: SsdIndexFile): String = json.encodeToString(file)
+    fun encode(file: SsdIndexFile): String {
+        val sw = StringWriter(256)
+        writeTo(sw, file)
+        return sw.toString()
+    }
+
+    /**
+     * 대용량 공용 인덱스(수십만 곡)를 거대한 JSON 문자열로 만들지 않고 [out] 에 흘려 쓴다.
+     * kotlinx.serialization 기본 직렬화와 같은 키·생략 규칙(널 artist/lrcPath 생략)을 따른다.
+     */
+    fun writeIndex(
+        out: Writer,
+        tracks: List<CachedTrack>,
+        skippedPaths: List<String>,
+        folderMtimesMs: Map<String, Long>,
+        updatedAt: Double
+    ) {
+        out.write("{\"version\":")
+        out.write(CURRENT_VERSION.toString())
+        out.write(",\"updatedAt\":")
+        JsonStream.writeDouble(out, updatedAt)
+        out.write(",\"tracks\":[")
+        for (i in tracks.indices) {
+            val t = tracks[i]
+            if (i > 0) out.write(','.code)
+            val lrcPath = t.lrcRelPath?.takeIf { it.isNotEmpty() }
+            val artist = t.artist?.takeIf { it.isNotBlank() }
+            out.write("{\"id\":")
+            JsonStream.writeString(out, t.id)
+            out.write(",\"name\":")
+            JsonStream.writeString(out, t.name)
+            out.write(",\"title\":")
+            JsonStream.writeString(out, t.title)
+            if (artist != null) {
+                out.write(",\"artist\":")
+                JsonStream.writeString(out, artist)
+            }
+            out.write(",\"ext\":")
+            JsonStream.writeString(out, t.ext)
+            out.write(",\"folderPath\":")
+            JsonStream.writeString(out, t.folderPath)
+            out.write(",\"hasLrc\":")
+            out.write(if (lrcPath != null) "true" else "false")
+            if (lrcPath != null) {
+                out.write(",\"lrcPath\":")
+                JsonStream.writeString(out, lrcPath)
+            }
+            out.write('}'.code)
+        }
+        out.write("],\"skippedFiles\":[")
+        for (i in skippedPaths.indices) {
+            if (i > 0) out.write(','.code)
+            JsonStream.writeString(out, skippedPaths[i])
+        }
+        out.write("],\"folderMtimes\":{")
+        var first = true
+        for ((key, valueMs) in folderMtimesMs) {
+            if (!first) out.write(','.code)
+            first = false
+            JsonStream.writeString(out, key)
+            out.write(':'.code)
+            JsonStream.writeDouble(out, valueMs / 1000.0)
+        }
+        out.write("}}")
+    }
+
+    /** 이미 만들어진 [SsdIndexFile] 을 스트리밍 직렬화한다. (테스트·호환용) */
+    fun writeTo(out: Writer, file: SsdIndexFile) {
+        out.write("{\"version\":")
+        out.write(file.version.toString())
+        out.write(",\"updatedAt\":")
+        JsonStream.writeDouble(out, file.updatedAt)
+        out.write(",\"tracks\":[")
+        for (i in file.tracks.indices) {
+            val t = file.tracks[i]
+            if (i > 0) out.write(','.code)
+            out.write("{\"id\":")
+            JsonStream.writeString(out, t.id)
+            out.write(",\"name\":")
+            JsonStream.writeString(out, t.name)
+            out.write(",\"title\":")
+            JsonStream.writeString(out, t.title)
+            if (t.artist != null) {
+                out.write(",\"artist\":")
+                JsonStream.writeString(out, t.artist)
+            }
+            out.write(",\"ext\":")
+            JsonStream.writeString(out, t.ext)
+            out.write(",\"folderPath\":")
+            JsonStream.writeString(out, t.folderPath)
+            out.write(",\"hasLrc\":")
+            out.write(if (t.hasLrc) "true" else "false")
+            if (t.lrcPath != null) {
+                out.write(",\"lrcPath\":")
+                JsonStream.writeString(out, t.lrcPath)
+            }
+            out.write('}'.code)
+        }
+        out.write("],\"skippedFiles\":[")
+        for (i in file.skippedFiles.indices) {
+            if (i > 0) out.write(','.code)
+            JsonStream.writeString(out, file.skippedFiles[i])
+        }
+        out.write("],\"folderMtimes\":{")
+        var first = true
+        for ((k, v) in file.folderMtimes) {
+            if (!first) out.write(','.code)
+            first = false
+            JsonStream.writeString(out, k)
+            out.write(':'.code)
+            JsonStream.writeDouble(out, v)
+        }
+        out.write("}}")
+    }
 
     fun decode(text: String?): SsdIndexFile? {
         if (text.isNullOrBlank()) return null
         val decoded = try {
             json.decodeFromString<SsdIndexFile>(text)
-        } catch (e: Exception) {
+        } catch (t: Throwable) {
+            // OOM 등 Error 도 포함해 앱이 꺼지지 않게 null 로 처리
             null
         } ?: return null
         // iOS 디코더와 동일하게: hasLrc 가 없어도 lrcPath 가 있으면 가사 있음으로 본다.

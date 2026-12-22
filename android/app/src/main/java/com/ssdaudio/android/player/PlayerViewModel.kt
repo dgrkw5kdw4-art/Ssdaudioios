@@ -29,6 +29,7 @@ import com.ssdaudio.android.core.FolderTree
 import com.ssdaudio.android.core.IndexCacheCodec
 import com.ssdaudio.android.core.LibraryIndexCache
 import com.ssdaudio.android.core.LibraryOps
+import com.ssdaudio.android.core.LibrarySanitizer
 import com.ssdaudio.android.core.LibrarySync
 import com.ssdaudio.android.core.SSDLibraryFile
 import com.ssdaudio.android.core.SsdIndexSync
@@ -44,6 +45,7 @@ import com.ssdaudio.android.core.ScanProgress
 import com.ssdaudio.android.core.SkippedFile
 import com.ssdaudio.android.core.TrackItem
 import com.ssdaudio.android.data.SafLibrary
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -157,13 +159,13 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     private val parsedLyrics = HashMap<String, List<LrcLine>>()
 
     // O(1) 조회용 인덱스 (Compose 상태 tracksById 도 같은 맵을 가리킨다)
-    private val tracksByIdMap = HashMap<String, TrackItem>()
-    private val trackIndexById = HashMap<String, Int>()
-    private val tagCheckedIds = HashSet<String>()
+    private var tracksByIdMap = HashMap<String, TrackItem>()
+    private var trackIndexById = HashMap<String, Int>()
+    private var tagCheckedIds = HashSet<String>()
 
     // 가수(아티스트) 인덱스: key(소문자) -> 곡 id 목록 / 표시 이름
-    private val artistIdsByKey = HashMap<String, MutableList<String>>()
-    private val artistNameByKey = HashMap<String, String>()
+    private var artistIdsByKey = HashMap<String, MutableList<String>>()
+    private var artistNameByKey = HashMap<String, String>()
     private var artistSummariesCache: List<ArtistSummary>? = null
 
     // 인덱스 캐시(아티스트 태그 반영 저장용) 및 백그라운드 태그 인덱싱 상태
@@ -476,7 +478,14 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             val rootName = cache.rootName.ifBlank { "SSD" }
             connectedRootName = rootName
             connectedRootDocId = cache.rootDocId
-            applyLibrary(prepared.tracks, prepared.byFolder, prepared.tree, cache, prepared.checkedIds, cache.skippedFiles)
+            try {
+                applyLibrary(prepared.tracks, prepared.byFolder, prepared.tree, cache, prepared.checkedIds, cache.skippedFiles)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                statusMessage = "캐시를 표시하지 못했습니다 · 다시 스캔해 주세요"
+                return@launch
+            }
             cacheAppliedTreeUri = treeUri.toString()
             var status = "$rootName 연결됨 · ${prepared.tracks.size}곡 (캐시)"
             if (cache.skippedFiles.isNotEmpty()) status += " · 불량 ${cache.skippedFiles.size}건 스킵"
@@ -565,10 +574,11 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
 
         scanGeneration += 1
         val generation = scanGeneration
+        val scanStartedAtMs = System.currentTimeMillis()
         connectedTreeUri = treeUri
         ssdReadOnly = false
         isScanning = true
-        scanProgress = ScanProgress(phase = ScanPhase.CONNECTING)
+        scanProgress = ScanProgress(phase = ScanPhase.CONNECTING, startedAtMs = scanStartedAtMs)
 
         viewModelScope.launch {
             val rootName = withContext(Dispatchers.IO) {
@@ -582,7 +592,8 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             connectedRootDocId = rootDocId
             statusMessage = "$rootName 연결 중..."
 
-            val outcome = withContext(Dispatchers.IO) {
+            val outcome = try {
+                withContext(Dispatchers.IO) {
                 // 1) 캐시 우선 연결: 강제 재스캔이 아니고 유효한 캐시가 있으면 SSD I/O 없이 즉시 복원
                 if (!forceRescan) {
                     val cache = saf.loadCache(treeUri, rootName)
@@ -653,7 +664,11 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                         withContext(Dispatchers.Main) {
                             if (generation == scanGeneration) {
                                 statusMessage = "$rootName 변경된 폴더 확인 중..."
-                                scanProgress = ScanProgress(phase = ScanPhase.CONNECTING)
+                                scanProgress = ScanProgress(
+                                    phase = ScanPhase.CONNECTING,
+                                    incremental = true,
+                                    startedAtMs = scanStartedAtMs
+                                )
                             }
                         }
                         val inc = saf.scanIncremental(
@@ -671,7 +686,9 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                                             trackCount = tick.trackCount,
                                             folderCount = tick.folderCount,
                                             skippedCount = tick.skippedCount,
-                                            incremental = true
+                                            incremental = true,
+                                            totalFolders = tick.totalFolders,
+                                            startedAtMs = scanStartedAtMs
                                         )
                                     }
                                 }
@@ -715,7 +732,10 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                 withContext(Dispatchers.Main) {
                     if (generation == scanGeneration) {
                         statusMessage = "$rootName 스캔 중..."
-                        scanProgress = ScanProgress(phase = ScanPhase.SCANNING)
+                        scanProgress = ScanProgress(
+                            phase = ScanPhase.SCANNING,
+                            startedAtMs = scanStartedAtMs
+                        )
                     }
                 }
                 val scanned = saf.scan(
@@ -732,7 +752,9 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                                     trackCount = tick.trackCount,
                                     folderCount = tick.folderCount,
                                     skippedCount = tick.skippedCount,
-                                    incremental = false
+                                    incremental = false,
+                                    totalFolders = tick.totalFolders,
+                                    startedAtMs = scanStartedAtMs
                                 )
                             }
                         }
@@ -771,6 +793,12 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                     lrcCount = scanned.lrcCount,
                     skipped = scanned.skipped
                 )
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                // 스캔·캐시 저장 중 OOM·IO 오류가 나도 앱이 꺼지지 않고 실패 안내만 남긴다.
+                ConnectOutcome(null, emptyMap(), emptyList(), null, emptySet(), cached = false, lrcCount = 0, failed = true)
             }
 
             if (generation != scanGeneration) return@launch
@@ -779,45 +807,80 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             if (outcome.failed || list == null) {
                 if (outcome.failed) {
                     statusMessage = "$rootName 스캔 실패 · 폴더 접근을 확인해 주세요."
-                    scanProgress = ScanProgress(phase = ScanPhase.FAILED)
+                    scanProgress = ScanProgress(phase = ScanPhase.FAILED, startedAtMs = scanStartedAtMs)
                 }
                 return@launch
             }
-            applyLibrary(list, outcome.byFolder, outcome.tree, outcome.cache, outcome.checkedIds, outcome.skipped)
-            cacheAppliedTreeUri = treeUri.toString()
-            scanProgress = ScanProgress(
-                phase = ScanPhase.FINISHED,
-                trackCount = list.size,
-                folderCount = outcome.byFolder.keys.count { it != SSD_ROOT_FOLDER_PATH },
-                skippedCount = outcome.skipped.size,
-                incremental = outcome.incremental
-            )
-            statusMessage = when {
-                outcome.indexLoaded -> "$rootName SSD 인덱스(${list.size}곡) 불러옴 — 스캔 생략"
-                outcome.cached -> "$rootName 연결됨 · ${list.size}곡 (캐시)"
-                outcome.incremental -> "$rootName ${list.size}곡 재스캔 완료 (재스캔 ${outcome.rescannedFolders}폴더 · 재사용 ${outcome.reusedFolders}폴더)"
-                else -> "$rootName ${list.size}곡 스캔 완료 (LRC ${outcome.lrcCount}개)"
-            }
-            if (outcome.skipped.isNotEmpty()) {
-                statusMessage = statusMessage + " · 불량 ${outcome.skipped.size}건 스킵"
-            }
-            if (outcome.indexLoaded) {
-                lastIndexTrackCount = list.size
-                if (outcome.indexUpdatedAtMs > 0) lastIndexSaveAt = outcome.indexUpdatedAtMs
-                ssdIndexMessage = "SSD 인덱스 ${list.size}곡 불러옴 (스캔 생략)"
-            } else if (!outcome.cached) {
-                // 전체/증분 스캔 완료: SSD 공용 인덱스도 백그라운드에서 갱신한다.
-                // (쓰기 권한 없음·읽기 전용 SSD 면 예외 없이 건너뜀)
-                outcome.cache?.let { cacheObj ->
-                    scheduleIndexSaveToSSD(treeUri, cacheObj, list.size, isAutomatic = true)
+            // ── 스캔 완료 후처리: 어떤 예외·OOM 도 앱 종료로 이어지지 않게 전체를 감싼다 ──
+            try {
+                applyLibrary(list, outcome.byFolder, outcome.tree, outcome.cache, outcome.checkedIds, outcome.skipped)
+                cacheAppliedTreeUri = treeUri.toString()
+                val finalCount = tracks.size
+                val finalSkipped = skippedFiles.size
+                scanProgress = ScanProgress(
+                    phase = ScanPhase.FINISHED,
+                    trackCount = finalCount,
+                    folderCount = outcome.byFolder.keys.count { it != SSD_ROOT_FOLDER_PATH },
+                    skippedCount = finalSkipped,
+                    incremental = outcome.incremental,
+                    startedAtMs = scanStartedAtMs
+                )
+                statusMessage = when {
+                    outcome.indexLoaded -> "$rootName SSD 인덱스(${finalCount}곡) 불러옴 — 스캔 생략"
+                    outcome.cached -> "$rootName 연결됨 · ${finalCount}곡 (캐시)"
+                    outcome.incremental -> "$rootName ${finalCount}곡 재스캔 완료 (재스캔 ${outcome.rescannedFolders}폴더 · 재사용 ${outcome.reusedFolders}폴더)"
+                    else -> "$rootName ${finalCount}곡 스캔 완료 (LRC ${outcome.lrcCount}개)"
                 }
+                if (finalSkipped > 0) {
+                    statusMessage = statusMessage + " · 불량 ${finalSkipped}건 스킵"
+                }
+                if (outcome.indexLoaded) {
+                    lastIndexTrackCount = finalCount
+                    if (outcome.indexUpdatedAtMs > 0) lastIndexSaveAt = outcome.indexUpdatedAtMs
+                    ssdIndexMessage = "SSD 인덱스 ${finalCount}곡 불러옴 (스캔 생략)"
+                } else if (!outcome.cached) {
+                    // 전체/증분 스캔 완료: SSD 공용 인덱스도 백그라운드에서 갱신한다.
+                    // (쓰기 권한 없음·읽기 전용 SSD 면 예외 없이 건너뜀)
+                    outcome.cache?.let { cacheObj ->
+                        scheduleIndexSaveToSSD(treeUri, cacheObj, finalCount, isAutomatic = true)
+                    }
+                }
+                startBackgroundTagIndexing()
+                autoMergeLibraryFromSSD(treeUri)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                statusMessage = "$rootName 스캔 완료 처리 중 오류 · 라이브러리는 그대로 유지됩니다"
+                scanProgress = ScanProgress(
+                    phase = ScanPhase.FAILED,
+                    trackCount = tracks.size,
+                    folderCount = 0,
+                    skippedCount = skippedFiles.size,
+                    startedAtMs = scanStartedAtMs
+                )
             }
-            startBackgroundTagIndexing()
-            autoMergeLibraryFromSSD(treeUri)
         }
     }
 
-    private fun applyLibrary(
+    /** 백그라운드(Dispatchers.Default)에서 만든 라이브러리 인덱스 묶음. 메인 스레드에서는 참조 교체만 한다. */
+    private class PreparedLibrary(
+        val tracks: List<TrackItem>,
+        val byFolder: Map<String, List<TrackItem>>,
+        val tree: List<FolderNode>,
+        val tracksById: HashMap<String, TrackItem>,
+        val trackIndexById: HashMap<String, Int>,
+        val grouping: ArtistIndex.Grouping,
+        val tagChecked: HashSet<String>,
+        val skipped: List<SkippedFile>
+    )
+
+    /**
+     * 스캔·캐시 복원 결과를 화면 상태로 반영한다.
+     * 수십만 곡에서 HashMap 구축·가수 그룹핑(O(N))을 메인 스레드에서 하면 ANR·크래시가 나므로
+     * 무거운 작업은 Dispatchers.Default 에서 끝내고 메인에서는 참조 교체와 Compose 상태 갱신만 한다.
+     * 또한 LazyColumn key 충돌로 앱이 죽지 않도록 중복 id/경로를 여기서 제거한다.
+     */
+    private suspend fun applyLibrary(
         newTracks: List<TrackItem>,
         byFolder: Map<String, List<TrackItem>>,
         tree: List<FolderNode>,
@@ -825,33 +888,41 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         checkedIds: Set<String>,
         skipped: List<SkippedFile>
     ) {
-        tracksByIdMap.clear()
-        trackIndexById.clear()
-        for ((i, track) in newTracks.withIndex()) {
-            tracksByIdMap[track.id] = track
-            trackIndexById[track.id] = i
+        val prepared = withContext(Dispatchers.Default) {
+            val uniqueTracks = LibrarySanitizer.uniqueTracks(newTracks)
+            val uniqueSkipped = LibrarySanitizer.uniqueSkipped(skipped)
+            val deduped = uniqueTracks.size != newTracks.size
+            val finalByFolder = if (deduped) FolderTree.groupTracksByFolder(uniqueTracks) else byFolder
+            val finalTree = if (deduped) FolderTree.buildFolderTree(finalByFolder) else tree
+            val byId = HashMap<String, TrackItem>(uniqueTracks.size * 2)
+            val indexById = HashMap<String, Int>(uniqueTracks.size * 2)
+            for ((i, track) in uniqueTracks.withIndex()) {
+                byId[track.id] = track
+                indexById[track.id] = i
+            }
+            // 가수 인덱스 재구성 (O(N))
+            val grouping = ArtistIndex.groupTracks(uniqueTracks)
+            // 이미 가수가 있거나 태그 확인을 마친 곡은 다음 실행에서 다시 파일을 열지 않는다.
+            val checked = HashSet<String>(checkedIds.size + uniqueTracks.size / 4 + 16)
+            checked.addAll(checkedIds)
+            for (t in uniqueTracks) if (!t.artist.isNullOrBlank()) checked.add(t.id)
+            PreparedLibrary(uniqueTracks, finalByFolder, finalTree, byId, indexById, grouping, checked, uniqueSkipped)
         }
-        tracksById = tracksByIdMap
-        tracksByFolder = byFolder
-        folderTree = tree
-        tracks = newTracks
-        currentCache = cache
-        skippedFiles = skipped
 
-        // 가수 인덱스 재구성 (O(N))
-        artistIdsByKey.clear()
-        artistNameByKey.clear()
-        val grouping = ArtistIndex.groupTracks(newTracks)
-        artistIdsByKey.putAll(grouping.idsByKey)
-        artistNameByKey.putAll(grouping.nameByKey)
+        // ── 메인 스레드: 참조 교체 + Compose 상태 갱신만 ──
+        tracksByIdMap = prepared.tracksById
+        trackIndexById = prepared.trackIndexById
+        tracksById = prepared.tracksById
+        tracksByFolder = prepared.byFolder
+        folderTree = prepared.tree
+        tracks = prepared.tracks
+        currentCache = cache
+        skippedFiles = prepared.skipped
+        artistIdsByKey = prepared.grouping.idsByKey
+        artistNameByKey = prepared.grouping.nameByKey
         artistSummariesCache = null
         artistVersion += 1
-
-        // 이미 가수가 있거나 태그 확인을 마친 곡은 다음 실행에서 다시 파일을 열지 않는다.
-        tagCheckedIds.clear()
-        tagCheckedIds.addAll(checkedIds)
-        for (t in newTracks) if (!t.artist.isNullOrBlank()) tagCheckedIds.add(t.id)
-
+        tagCheckedIds = prepared.tagChecked
         libraryVersion += 1
 
         val currentId = currentTrack?.id ?: controller?.currentMediaItem?.mediaId
@@ -975,28 +1046,34 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         val checkedSnapshot = HashSet(tagCheckedIds)
         val skippedSnapshot = skippedFiles
         viewModelScope.launch(Dispatchers.IO) {
-            val artistById = HashMap<String, String>(snapshot.size)
-            for (t in snapshot) {
-                val a = t.artist
-                if (!a.isNullOrBlank()) artistById[t.id] = a
-            }
-            val updatedTracks = base.tracks.map { c ->
-                val a = artistById[c.id]
-                val checked = checkedSnapshot.contains(c.id)
-                when {
-                    a != null && a != c.artist -> c.copy(artist = a, artistChecked = true)
-                    checked && !c.artistChecked -> c.copy(artistChecked = true)
-                    else -> c
+            try {
+                val artistById = HashMap<String, String>(snapshot.size)
+                for (t in snapshot) {
+                    val a = t.artist
+                    if (!a.isNullOrBlank()) artistById[t.id] = a
                 }
-            }
-            val next = base.copy(
-                tracks = updatedTracks,
-                savedAt = System.currentTimeMillis(),
-                skippedFiles = skippedSnapshot
-            )
-            saf.saveCache(next)
-            withContext(Dispatchers.Main) {
-                if (generation == tagIndexGeneration) currentCache = next
+                val updatedTracks = base.tracks.map { c ->
+                    val a = artistById[c.id]
+                    val checked = checkedSnapshot.contains(c.id)
+                    when {
+                        a != null && a != c.artist -> c.copy(artist = a, artistChecked = true)
+                        checked && !c.artistChecked -> c.copy(artistChecked = true)
+                        else -> c
+                    }
+                }
+                val next = base.copy(
+                    tracks = updatedTracks,
+                    savedAt = System.currentTimeMillis(),
+                    skippedFiles = skippedSnapshot
+                )
+                saf.saveCache(next)
+                withContext(Dispatchers.Main) {
+                    if (generation == tagIndexGeneration) currentCache = next
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                // 백그라운드 캐시 저장 실패(OOM·IO)로 앱이 꺼지지 않게 조용히 넘긴다.
             }
         }
     }
@@ -1043,7 +1120,15 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
 
     fun favoriteTracks(): List<TrackItem> = tracks.filter { it.id in favorites }
 
-    fun tracksForIds(ids: List<String>): List<TrackItem> = ids.mapNotNull { tracksById[it] }
+    fun tracksForIds(ids: List<String>): List<TrackItem> {
+        if (ids.size <= 1) return ids.mapNotNull { tracksById[it] }
+        val seen = HashSet<String>(ids.size * 2)
+        val out = ArrayList<TrackItem>(ids.size)
+        for (id in ids) {
+            if (seen.add(id)) tracksById[id]?.let { out.add(it) }
+        }
+        return out
+    }
 
     fun toggleFavorite(trackId: String) {
         favorites = LibraryOps.toggleFavorite(favorites, trackId)
@@ -1254,14 +1339,24 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         val mtimes = cache.folderMtimes
         autoIndexSaveJob = viewModelScope.launch {
             val nowMs = System.currentTimeMillis()
-            val ok = withContext(Dispatchers.IO) {
-                val file = SsdIndexSync.makeFile(
-                    tracks = cachedTracks,
-                    skippedPaths = skippedPaths,
-                    folderMtimesMs = mtimes,
-                    updatedAt = nowMs / 1000.0
-                )
-                saf.writeRootTextFile(treeUri, SsdIndexSync.FILE_NAME, SsdIndexSync.encode(file))
+            val ok = try {
+                withContext(Dispatchers.IO) {
+                    // 수십만 곡 JSON 을 문자열로 만들지 않고 SSD 루트 파일로 스트리밍 기록.
+                    // 쓰기 권한 없음·USB 분리·OOM 도 모두 false 로 돌려 앱이 꺼지지 않게 한다.
+                    saf.writeRootJsonFile(treeUri, SsdIndexSync.FILE_NAME) { writer ->
+                        SsdIndexSync.writeIndex(
+                            out = writer,
+                            tracks = cachedTracks,
+                            skippedPaths = skippedPaths,
+                            folderMtimesMs = mtimes,
+                            updatedAt = nowMs / 1000.0
+                        )
+                    }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                false
             }
             if (connectedTreeUri != treeUri) return@launch
             if (ok) {
@@ -1312,7 +1407,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         val nowMs = System.currentTimeMillis()
         val merged = LibrarySync.merge(local, remote, nowMs / 1000.0)
         favorites = merged.favorites.toSet()
-        playlists = merged.playlists
+        playlists = LibrarySanitizer.uniquePlaylists(merged.playlists)
         libraryUpdatedAtMs = nowMs
         val payload = SavedLibraryData(
             favorites = favorites.toList(),
