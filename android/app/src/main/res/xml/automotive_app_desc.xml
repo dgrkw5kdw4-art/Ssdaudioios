@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android Auto: 이 앱은 미디어 브라우징/재생 앱이다 -->
+<automotiveApp>
+    <uses name="media" />
+</automotiveApp>

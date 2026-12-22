@@ -59,7 +59,10 @@ object ArtistIndex {
             .map { ArtistSummary(name = it.value, trackCount = idsByKey[it.key]?.size ?: 0) }
             .sortedWith { a, b -> FolderTree.naturalCompare(a.name, b.name) }
 
-    /** 가수 이름에서 검색어를 찾는다. (대소문자 무시, 최대 [limit]명) */
+    /**
+     * 가수 이름에서 검색어를 찾는다. (대소문자 무시, 최대 [limit]명)
+     * 검색어가 초성으로만 이뤄져 있으면(예: `ㅇㅇ`) 가수 이름의 초성으로도 찾는다.
+     */
     fun searchArtists(
         artists: List<ArtistSummary>,
         rawQuery: String,
@@ -69,7 +72,7 @@ object ArtistIndex {
         if (query.isEmpty() || limit <= 0) return emptyList()
         val out = ArrayList<ArtistSummary>(minOf(limit, 16))
         for (artist in artists) {
-            if (artist.name.contains(query, ignoreCase = true)) {
+            if (KoreanChoseong.matches(query, artist.name)) {
                 out.add(artist)
                 if (out.size >= limit) break
             }

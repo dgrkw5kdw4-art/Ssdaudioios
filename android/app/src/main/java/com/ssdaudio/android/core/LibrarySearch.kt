@@ -7,6 +7,9 @@ package com.ssdaudio.android.core
  *  1) 가수 폴더 — 검색어와 일치하는 가수(아티스트) 요약 + 가수/폴더명이 일치하는 폴더 노드
  *  2) 가수 곡   — 아티스트명이 검색어와 일치하는 곡(가수 일치 곡)이 제목 일치 곡보다 먼저
  *
+ * 검색어가 초성으로만 이뤄져 있으면(예: `ㅇㅇ` → 아이유, `ㄱㄱ` → 김광석) 가수명·폴더명·
+ * 곡 제목을 초성으로 매칭한다. 일반/혼합 검색어는 기존 부분 문자열 방식을 그대로 유지한다.
+ *
  * 순수 함수라 JVM 단위 테스트에서 그대로 검증한다.
  */
 object LibrarySearch {
@@ -52,7 +55,7 @@ object LibrarySearch {
 
         for (track in tracks) {
             val artist = track.artist
-            if (artist.isNullOrBlank() || !artist.contains(query, ignoreCase = true)) continue
+            if (artist.isNullOrBlank() || !KoreanChoseong.matches(query, artist)) continue
             if (artistTracks.size >= trackLimit) {
                 truncated = true
                 break
@@ -64,8 +67,8 @@ object LibrarySearch {
         if (remaining > 0) {
             for (track in tracks) {
                 val artist = track.artist
-                if (!artist.isNullOrBlank() && artist.contains(query, ignoreCase = true)) continue
-                if (!track.title.contains(query, ignoreCase = true)) continue
+                if (!artist.isNullOrBlank() && KoreanChoseong.matches(query, artist)) continue
+                if (!KoreanChoseong.matches(query, track.title)) continue
                 if (remaining <= 0) {
                     truncated = true
                     break

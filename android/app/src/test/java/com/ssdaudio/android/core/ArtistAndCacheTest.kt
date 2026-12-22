@@ -96,11 +96,11 @@ class ArtistAndCacheTest {
         val iu = summaries.first { it.name == "아이유" }
         assertEquals(1, iu.trackCount)
 
-        // 검색: 대소문자 무시 + limit
+        // 검색: 대소문자 무시 + limit + 초성 검색(v10: "ㅇ" → 아이유)
         val found = ArtistIndex.searchArtists(summaries, "bt", 10)
         assertEquals(listOf(bts), found)
-        val limited = ArtistIndex.searchArtists(summaries, "ㅇ", 10)
-        assertTrue(limited.isEmpty())
+        val choseong = ArtistIndex.searchArtists(summaries, "ㅇ", 10)
+        assertEquals(listOf(iu), choseong)
         assertTrue(ArtistIndex.searchArtists(summaries, "   ", 10).isEmpty())
         assertTrue(ArtistIndex.searchArtists(summaries, "b", 0).isEmpty())
     }

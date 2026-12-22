@@ -24,12 +24,18 @@ import com.google.common.util.concurrent.ListenableFuture
 import com.ssdaudio.android.core.ArtistIndex
 import com.ssdaudio.android.core.ArtistSummary
 import com.ssdaudio.android.core.Crossfade
+import com.ssdaudio.android.core.EqPreset
+import com.ssdaudio.android.core.EqPresets
 import com.ssdaudio.android.core.FolderNode
+import com.ssdaudio.android.core.FolderPlayHistory
+import com.ssdaudio.android.core.FolderPlayStats
 import com.ssdaudio.android.core.FolderTree
 import com.ssdaudio.android.core.IndexCacheCodec
+import com.ssdaudio.android.core.KoreanChoseong
 import com.ssdaudio.android.core.LibraryIndexCache
 import com.ssdaudio.android.core.LibraryOps
 import com.ssdaudio.android.core.LibrarySanitizer
+import com.ssdaudio.android.core.LibrarySearch
 import com.ssdaudio.android.core.LibrarySync
 import com.ssdaudio.android.core.SSDLibraryFile
 import com.ssdaudio.android.core.SsdIndexSync
@@ -43,6 +49,8 @@ import com.ssdaudio.android.core.SSD_ROOT_FOLDER_PATH
 import com.ssdaudio.android.core.ScanPhase
 import com.ssdaudio.android.core.ScanProgress
 import com.ssdaudio.android.core.SkippedFile
+import com.ssdaudio.android.core.SleepTimer
+import com.ssdaudio.android.core.SleepTimerMode
 import com.ssdaudio.android.core.TrackItem
 import com.ssdaudio.android.data.SafLibrary
 import kotlinx.coroutines.CancellationException
@@ -131,6 +139,37 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     var crossfadeSeconds by mutableIntStateOf(0)
         private set
 
+    // ── 하이파이 EQ (v10) ─────────────────────────────────────────────────
+    var eqEnabled by mutableStateOf(false)
+        private set
+    var eqPresetKey by mutableStateOf(EqPresets.FLAT.key)
+        private set
+    var eqBands by mutableStateOf(List(EqPresets.BAND_COUNT) { 0f })
+        private set
+    /** 기기 EQ 지원 상태 문구 (PlaybackService 가 알려 준다) */
+    var eqStatus by mutableStateOf("")
+        private set
+    private var customEqBands: List<Float> = List(EqPresets.BAND_COUNT) { 0f }
+
+    // ── 취침 타이머 (v10) ─────────────────────────────────────────────────
+    var sleepTimerMode by mutableStateOf<SleepTimerMode?>(null)
+        private set
+    var sleepTimerRemainingMs by mutableStateOf(0L)
+        private set
+    private var sleepTimerEndAtMs = 0L
+
+    // ── 블루투스 자동 이어 듣기 (v10) ──────────────────────────────────────
+    var bluetoothAutoResume by mutableStateOf(true)
+        private set
+
+    // ── 폴더 재생 기록 / 숨은 폴더 추천 (v10) ──────────────────────────────
+    var folderStatsVersion by mutableIntStateOf(0)
+        private set
+    private var folderPlayStats = FolderPlayStats()
+    private var lastTrackId: String? = null
+    private var lastPositionMs: Long = 0L
+    private var lastSavedPositionAtMs: Long = 0L
+
     // ── SSD 보관함 동기화 (SSDAudio_library.json) ──────────────────────────
     /** 마지막 SSD 동기화 시각 (epoch ms, 0이면 아직 없음) */
     var lastLibrarySyncAt by mutableStateOf(0L)
@@ -181,6 +220,11 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     private var fadeInTrackId: String? = null
     private var fadeInStartMs: Long = 0L
     private var lastCrossfadeVolume: Float = -1f
+    // 블루투스 자동 이어 듣기 볼륨 페이드인 상태 (2.5초)
+    private var autoResumeFadeId: String? = null
+    private var autoResumeFadeStartMs: Long = 0L
+    // 블루투스 오디오 연결 감시
+    private var bluetoothMonitor: BluetoothAutoResumeMonitor? = null
 
     // SSD 보관함 동기화 상태
     private var autoSyncJob: Job? = null
@@ -201,12 +245,129 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         startPositionTicker()
         connectController()
         registerPlaybackCommandBridge()
+        registerEqStatusBridge()
+        registerLibraryBridge()
+        startBluetoothMonitor()
         restoreSavedSSD(retryOnMountFailure = true)
     }
 
     private fun registerPlaybackCommandBridge() {
         PlaybackCommandBridge.onNext = nextBridgeHandler
         PlaybackCommandBridge.onPrevious = previousBridgeHandler
+    }
+
+    private val eqStatusHandler: (String) -> Unit = { status ->
+        eqStatus = status
+    }
+
+    private fun registerEqStatusBridge() {
+        PlaybackFxBridge.onEqStatus = eqStatusHandler
+        // 서비스가 아직 생성되기 전에 저장된 EQ 설정을 브리지에 올려 둔다.
+        PlaybackFxBridge.setEq(eqEnabled, eqBands)
+    }
+
+    private fun startBluetoothMonitor() {
+        if (bluetoothMonitor != null) return
+        runCatching {
+            val monitor = BluetoothAutoResumeMonitor(getApplication()) {
+                onBluetoothAudioConnected()
+            }
+            monitor.start()
+            bluetoothMonitor = monitor
+        }
+    }
+
+    /** 블루투스 오디오 기기가 새로 연결됐을 때: 토글이 켜져 있고 재생 중이 아니면 마지막 곡을 이어 재생 */
+    private fun onBluetoothAudioConnected() {
+        if (!bluetoothAutoResume) return
+        if (isPlaying) return
+        viewModelScope.launch(Dispatchers.Main.immediate) {
+            resumeLastPlaybackFromBluetooth()
+        }
+    }
+
+    // ── Android Auto / MediaLibraryService 브리지 ──────────────────────────
+
+    private fun autoTrack(track: TrackItem): LibraryBridge.AutoTrack = LibraryBridge.AutoTrack(
+        id = track.id,
+        title = track.title,
+        artist = track.artist,
+        uri = track.uri,
+        ext = track.ext,
+        folderPath = track.folderPath
+    )
+
+    private fun registerLibraryBridge() {
+        LibraryBridge.provider = object : LibraryBridge.Provider {
+            override fun artists(): List<Pair<String, Int>> =
+                artistSummaries().map { it.name to it.trackCount }
+
+            override fun artistTracks(artistName: String): List<LibraryBridge.AutoTrack> =
+                tracksForArtist(artistName)
+                    .filter { it.uri.isNotBlank() }
+                    .map { autoTrack(it) }
+
+            override fun favorites(): List<LibraryBridge.AutoTrack> =
+                favoriteTracks().filter { it.uri.isNotBlank() }.map { autoTrack(it) }
+
+            override fun playlists(): List<Pair<String, String>> =
+                playlists.map { it.id to it.name }
+
+            override fun playlistTracks(playlistId: String): List<LibraryBridge.AutoTrack> {
+                val playlist = playlists.firstOrNull { it.id == playlistId } ?: return emptyList()
+                return tracksForIds(playlist.trackIds)
+                    .filter { it.uri.isNotBlank() }
+                    .map { autoTrack(it) }
+            }
+
+            override fun track(id: String): LibraryBridge.AutoTrack? =
+                tracksByIdMap[id]?.takeIf { it.uri.isNotBlank() }?.let { autoTrack(it) }
+
+            override fun search(query: String, limit: Int): List<LibraryBridge.AutoTrack> {
+                val q = query.trim()
+                if (q.isEmpty() || limit <= 0) return emptyList()
+                val out = ArrayList<LibraryBridge.AutoTrack>(minOf(limit, 32))
+                for (t in tracks) {
+                    if (t.uri.isBlank()) continue
+                    if (KoreanChoseong.matches(q, t.title) ||
+                        KoreanChoseong.matches(q, t.artist) ||
+                        KoreanChoseong.matches(q, t.folderPath)
+                    ) {
+                        out.add(autoTrack(t))
+                        if (out.size >= limit) break
+                    }
+                }
+                return out
+            }
+
+            override fun lastPlayed(): Pair<LibraryBridge.AutoTrack, Long>? {
+                val id = lastTrackId ?: currentTrack?.id ?: return null
+                val track = tracksByIdMap[id]?.takeIf { it.uri.isNotBlank() } ?: return null
+                return autoTrack(track) to lastPositionMs.coerceAtLeast(0L)
+            }
+
+            override fun onExternalPlay(mediaIds: List<String>, index: Int, positionMs: Long) {
+                viewModelScope.launch(Dispatchers.Main.immediate) {
+                    externalPlay(mediaIds, index, positionMs)
+                }
+            }
+        }
+    }
+
+    /** Android Auto 등 외부 미디어 브라우저에서 선택한 곱 목록/인덱스로 앱 큐를 재생한다. */
+    fun externalPlay(mediaIds: List<String>, index: Int, positionMs: Long) {
+        if (controller == null) return
+        val valid = mediaIds.filter { tracksByIdMap.containsKey(it) }
+        if (valid.isEmpty()) return
+        val targetId = mediaIds.getOrNull(index)?.takeIf { valid.contains(it) } ?: valid.first()
+        val idx = valid.indexOf(targetId).coerceAtLeast(0)
+        playRequestGeneration += 1
+        consecutivePlaybackFailures = 0
+        queue.playAtIndex(valid, idx)
+        shuffle = queue.shuffle
+        currentTrack = tracksByIdMap[targetId]
+        resetFadeVolume()
+        playCurrentQueueEntry(positionMs.coerceAtLeast(0L))
     }
 
     // ── MediaController 연결 ─────────────────────────────────────────────
@@ -310,8 +471,82 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                     if (d > 0) durationMs = d
                     updateActiveLyric()
                     updateCrossfadeVolume()
+                    persistLastPlayedThrottled(c)
                 }
+                updateSleepTimerTick()
             }
+        }
+    }
+
+    // ── 마지막 재생 곡·위치 (블루투스 자동 이어 듣기 · Auto 재생 재개) ─────────
+
+    private fun persistLastPlayedThrottled(c: MediaController) {
+        val now = System.currentTimeMillis()
+        if (now - lastSavedPositionAtMs < LAST_POSITION_SAVE_INTERVAL_MS) return
+        val track = currentTrack ?: return
+        lastSavedPositionAtMs = now
+        lastTrackId = track.id
+        lastPositionMs = c.currentPosition.coerceAtLeast(0L)
+        libraryPrefs.edit()
+            .putString(KEY_LAST_TRACK_ID, lastTrackId)
+            .putLong(KEY_LAST_POSITION_MS, lastPositionMs)
+            .apply()
+    }
+
+    private fun saveLastPlayedNow() {
+        val track = currentTrack ?: return
+        val c = controller
+        lastTrackId = track.id
+        lastPositionMs = c?.currentPosition?.coerceAtLeast(0L) ?: positionMs.coerceAtLeast(0L)
+        libraryPrefs.edit()
+            .putString(KEY_LAST_TRACK_ID, lastTrackId)
+            .putLong(KEY_LAST_POSITION_MS, lastPositionMs)
+            .apply()
+    }
+
+    /** 블루투스 오디오 연결 시: 마지막 곡/위치에서 2.5초 페이드인으로 이어 재생한다. */
+    private fun resumeLastPlaybackFromBluetooth() {
+        if (!bluetoothAutoResume || isPlaying) return
+        val c = controller ?: return
+        val id = lastTrackId ?: currentTrack?.id ?: return
+        val track = tracksByIdMap[id] ?: return
+        val resumeAt = if (currentTrack?.id == id && positionMs > 0L) positionMs else lastPositionMs
+        val pos = resumeAt.coerceAtLeast(0L)
+        val sameLoaded = c.mediaItemCount > 0 && c.currentMediaItem?.mediaId == id && currentTrack?.id == id
+        if (sameLoaded) {
+            autoResumeFadeId = id
+            autoResumeFadeStartMs = SystemClock.elapsedRealtime()
+            lastCrossfadeVolume = 0f
+            PlaybackFxBridge.setVolume(0f)
+            c.seekTo(pos)
+            positionMs = pos
+            c.play()
+            statusMessage = "블루투스 연결 · 이어 듣기 (${track.title})"
+            return
+        }
+        val gen = ++playRequestGeneration
+        consecutivePlaybackFailures = 0
+        viewModelScope.launch {
+            val prepared = withContext(Dispatchers.Default) {
+                val all = tracks
+                val ids = ArrayList<String>(all.size).also { out -> for (t in all) out.add(t.id) }
+                var idx = ids.indexOf(id)
+                if (idx < 0) {
+                    ids.clear()
+                    ids.add(track.id)
+                    idx = 0
+                }
+                Pair(ids, idx)
+            }
+            if (gen != playRequestGeneration) return@launch
+            queue.playAtIndex(prepared.first, prepared.second)
+            shuffle = queue.shuffle
+            autoResumeFadeId = id
+            autoResumeFadeStartMs = SystemClock.elapsedRealtime()
+            lastCrossfadeVolume = 0f
+            PlaybackFxBridge.setVolume(0f)
+            playCurrentQueueEntry(pos)
+            statusMessage = "블루투스 연결 · 이어 듣기 (${track.title})"
         }
     }
 
@@ -1176,6 +1411,23 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         lastIndexSaveAt = libraryPrefs.getLong(KEY_LAST_INDEX_SAVE_AT, 0L)
         libraryUpdatedAtMs = libraryPrefs.getLong(KEY_LIBRARY_UPDATED_AT, 0L)
         PlaybackFxBridge.normalizeEnabled = normalizeVolume
+
+        // v10: 하이파이 EQ · 블루투스 자동 이어 듣기 · 폴더 재생 기록 · 마지막 재생 위치
+        eqEnabled = libraryPrefs.getBoolean(KEY_EQ_ENABLED, false)
+        val savedPresetKey = libraryPrefs.getString(KEY_EQ_PRESET, EqPresets.FLAT.key) ?: EqPresets.FLAT.key
+        eqPresetKey = EqPresets.byKey(savedPresetKey).key
+        customEqBands = EqPresets.decodeBands(libraryPrefs.getString(KEY_EQ_CUSTOM_BANDS, null))
+            ?: List(EqPresets.BAND_COUNT) { 0f }
+        eqBands = if (eqPresetKey == EqPresets.CUSTOM_KEY) {
+            customEqBands
+        } else {
+            EqPresets.byKey(eqPresetKey).bandsDb
+        }
+        bluetoothAutoResume = libraryPrefs.getBoolean(KEY_BLUETOOTH_AUTO_RESUME, true)
+        folderPlayStats = FolderPlayHistory.decode(libraryPrefs.getString(KEY_FOLDER_PLAY_STATS, null))
+        lastTrackId = libraryPrefs.getString(KEY_LAST_TRACK_ID, null)
+        lastPositionMs = libraryPrefs.getLong(KEY_LAST_POSITION_MS, 0L)
+
         val data = IndexCacheCodec.decodeSaved(libraryPrefs.getString(KEY_LIBRARY, null))
         if (data != null) {
             favorites = data.favorites.toSet()
@@ -1453,33 +1705,238 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         updateCrossfadeVolume()
     }
 
+    // ── 하이파이 EQ (v10) ─────────────────────────────────────────────────
+
+    /** 현재 적용 중인 EQ 프리셋 */
+    val currentEqPreset: EqPreset get() = EqPresets.byKey(eqPresetKey)
+
+    fun updateEqEnabled(enabled: Boolean) {
+        eqEnabled = enabled
+        libraryPrefs.edit().putBoolean(KEY_EQ_ENABLED, enabled).apply()
+        PlaybackFxBridge.setEq(enabled, eqBands)
+    }
+
+    fun selectEqPreset(key: String) {
+        val preset = EqPresets.byKey(key)
+        eqPresetKey = preset.key
+        eqBands = if (preset.key == EqPresets.CUSTOM_KEY) customEqBands else EqPresets.normalizeBands(preset.bandsDb)
+        libraryPrefs.edit()
+            .putString(KEY_EQ_PRESET, eqPresetKey)
+            .apply()
+        PlaybackFxBridge.setEq(eqEnabled, eqBands)
+    }
+
+    /** 밴드 슬라이더 조절: "사용자 커스텀" 프리셋으로 전환된다. */
+    fun updateEqBand(index: Int, db: Float) {
+        if (index !in 0 until EqPresets.BAND_COUNT) return
+        val next = eqBands.toMutableList()
+        next[index] = EqPresets.clampDb(db)
+        eqBands = EqPresets.normalizeBands(next)
+        customEqBands = eqBands
+        eqPresetKey = EqPresets.CUSTOM_KEY
+        libraryPrefs.edit()
+            .putString(KEY_EQ_PRESET, eqPresetKey)
+            .putString(KEY_EQ_CUSTOM_BANDS, EqPresets.encodeBands(customEqBands))
+            .apply()
+        PlaybackFxBridge.setEq(eqEnabled, eqBands)
+    }
+
+    fun resetCustomEq() {
+        customEqBands = List(EqPresets.BAND_COUNT) { 0f }
+        eqBands = customEqBands
+        eqPresetKey = EqPresets.CUSTOM_KEY
+        libraryPrefs.edit()
+            .putString(KEY_EQ_PRESET, eqPresetKey)
+            .putString(KEY_EQ_CUSTOM_BANDS, EqPresets.encodeBands(customEqBands))
+            .apply()
+        PlaybackFxBridge.setEq(eqEnabled, eqBands)
+    }
+
+    // ── 취침 타이머 (v10) ─────────────────────────────────────────────────
+
+    val sleepTimerActive: Boolean get() = sleepTimerMode != null
+
+    /** 숫자 버튼(15·30·45·60분) 타이머 시작 */
+    fun startSleepTimerMinutes(minutes: Int) {
+        if (minutes <= 0) {
+            cancelSleepTimer()
+            return
+        }
+        val now = SystemClock.elapsedRealtime()
+        sleepTimerEndAtMs = SleepTimer.endAtFor(minutes, now)
+        sleepTimerMode = SleepTimerMode.MINUTES
+        sleepTimerRemainingMs = minutes * 60_000L
+        lastCrossfadeVolume = -1f
+        updateCrossfadeVolume()
+        statusMessage = "취침 타이머 ${minutes}분 시작"
+    }
+
+    /** 현재 곡이 끝나면 일시정지 (마지막 10초 페이드아웃) */
+    fun startSleepTimerEndOfTrack() {
+        sleepTimerMode = SleepTimerMode.END_OF_TRACK
+        sleepTimerEndAtMs = 0L
+        val c = controller
+        val dur = if (c != null && c.duration > 0) c.duration else durationMs
+        val pos = c?.currentPosition?.coerceAtLeast(0L) ?: positionMs.coerceAtLeast(0L)
+        sleepTimerRemainingMs = if (dur > 0) (dur - pos).coerceAtLeast(0L) else 0L
+        lastCrossfadeVolume = -1f
+        updateCrossfadeVolume()
+        statusMessage = "취침 타이머 · 현재 곡이 끝나면 일시정지"
+    }
+
+    fun cancelSleepTimer() {
+        if (sleepTimerMode == null) return
+        sleepTimerMode = null
+        sleepTimerEndAtMs = 0L
+        sleepTimerRemainingMs = 0L
+        lastCrossfadeVolume = -1f
+        if (controller?.isPlaying == true) updateCrossfadeVolume()
+        statusMessage = "취침 타이머 해제"
+    }
+
+    private fun updateSleepTimerTick() {
+        when (sleepTimerMode) {
+            SleepTimerMode.MINUTES -> {
+                val remaining = SleepTimer.remainingMs(sleepTimerEndAtMs, SystemClock.elapsedRealtime())
+                if (remaining != sleepTimerRemainingMs) sleepTimerRemainingMs = remaining
+                if (remaining <= 0L) finishSleepTimer()
+            }
+            SleepTimerMode.END_OF_TRACK -> {
+                val c = controller
+                if (c != null && c.isPlaying) {
+                    val dur = if (c.duration > 0) c.duration else durationMs
+                    val pos = c.currentPosition.coerceAtLeast(0L)
+                    val remaining = if (dur > 0) (dur - pos).coerceAtLeast(0L) else 0L
+                    if (remaining != sleepTimerRemainingMs) sleepTimerRemainingMs = remaining
+                }
+            }
+            null -> {}
+        }
+    }
+
+    /** 타이머 종료: 일시정지하고 원래(기본) 볼륨으로 복원한다. */
+    private fun finishSleepTimer() {
+        if (sleepTimerMode == null) return
+        val wasEndOfTrack = sleepTimerMode == SleepTimerMode.END_OF_TRACK
+        sleepTimerMode = null
+        sleepTimerEndAtMs = 0L
+        sleepTimerRemainingMs = 0L
+        runCatching {
+            val c = controller
+            if (c != null) {
+                if (c.isPlaying) c.pause()
+                if (wasEndOfTrack && c.playbackState == Player.STATE_ENDED) c.seekTo(0L)
+            }
+        }
+        resetFadeVolume()
+        statusMessage = "취침 타이머 종료 · 재생을 일시정지했습니다"
+    }
+
+    // ── 블루투스 자동 이어 듣기 (v10) ────────────────────────────────────
+
+    fun updateBluetoothAutoResume(enabled: Boolean) {
+        bluetoothAutoResume = enabled
+        libraryPrefs.edit().putBoolean(KEY_BLUETOOTH_AUTO_RESUME, enabled).apply()
+        statusMessage = if (enabled) "블루투스 자동 이어 듣기 켜짐" else "블루투스 자동 이어 듣기 꺼짐"
+    }
+
+    // ── 안 들어본 폴더 랜덤 추천 ("오늘의 숨은 폴더", v10) ─────────────────
+
+    private fun recordFolderPlayed(folderPath: String) {
+        val key = FolderPlayHistory.topLevelFolderKey(folderPath) ?: return
+        val next = FolderPlayHistory.record(folderPlayStats, key, System.currentTimeMillis())
+        if (next == folderPlayStats) return
+        folderPlayStats = next
+        folderStatsVersion += 1
+        libraryPrefs.edit()
+            .putString(KEY_FOLDER_PLAY_STATS, FolderPlayHistory.encode(next))
+            .apply()
+    }
+
+    /** 폴더 탭 대분류 중 안 들어본(없으면 가장 오래된) 폴더 하나를 추천한다. */
+    fun recommendHiddenFolder(): FolderNode? {
+        val roots = folderTree
+        if (roots.isEmpty()) return null
+        val pick = FolderPlayHistory.recommend(roots.map { it.path }, folderPlayStats)
+            ?: return null
+        return roots.firstOrNull { it.path == pick }
+    }
+
+    fun unplayedFolderCount(): Int = FolderPlayHistory.unplayedCount(
+        folderTree.map { it.path },
+        folderPlayStats
+    )
+
+    /** 폴더 경로의 곡 수(하위 포함) — 추천 버튼 안내에 사용 */
+    fun trackCountInFolder(folderPath: String): Int =
+        FolderTree.findNode(folderTree, folderPath)?.trackCount ?: 0
+
     private fun baseVolume(): Float = if (normalizeVolume) NORMALIZED_BASE_VOLUME else 1.0f
 
-    /** 현재 시각 기준 페이드 계수 (페이드인 × 페이드아웃). 크로스페이드가 꺼져 있으면 1. */
+    /**
+     * 현재 시각 기준 페이드 계수 (크로스페이드 × 블루투스 이어 듣기 페이드인 × 취침 타이머 페이드아웃).
+     * 세 기능이 모두 꺼져 있으면 1.
+     */
     private fun currentFadeFactor(): Float {
-        val cfMs = crossfadeSeconds * 1000L
-        if (cfMs <= 0L) return 1f
         var factor = 1f
-        val fadeId = fadeInTrackId
-        if (fadeId != null && fadeId == (queue.currentId ?: currentTrack?.id)) {
-            val elapsed = SystemClock.elapsedRealtime() - fadeInStartMs
-            factor = Crossfade.fadeInFactor(elapsed, cfMs)
-            if (factor >= 1f) {
-                fadeInTrackId = null
-                fadeInStartMs = 0L
+        val cfMs = crossfadeSeconds * 1000L
+        if (cfMs > 0L) {
+            val fadeId = fadeInTrackId
+            if (fadeId != null && fadeId == (queue.currentId ?: currentTrack?.id)) {
+                val elapsed = SystemClock.elapsedRealtime() - fadeInStartMs
+                factor = minOf(factor, Crossfade.fadeInFactor(elapsed, cfMs))
+                if (Crossfade.fadeInFactor(elapsed, cfMs) >= 1f) {
+                    fadeInTrackId = null
+                    fadeInStartMs = 0L
+                }
+            }
+            val c = controller
+            if (c != null && c.isPlaying) {
+                val dur = if (c.duration > 0) c.duration else durationMs
+                val pos = c.currentPosition.coerceAtLeast(0L)
+                val remaining = dur - pos
+                // 아주 짧은 곡(크로스페이드 2배 이하)은 페이드아웃을 생략해 곡 전체가 묻히지 않게 한다.
+                if (dur > cfMs * 2 && remaining in 1..cfMs) {
+                    factor = minOf(factor, Crossfade.fadeOutFactor(remaining, cfMs))
+                }
             }
         }
-        val c = controller
-        if (c != null && c.isPlaying) {
-            val dur = if (c.duration > 0) c.duration else durationMs
-            val pos = c.currentPosition.coerceAtLeast(0L)
-            val remaining = dur - pos
-            // 아주 짧은 곡(크로스페이드 2배 이하)은 페이드아웃을 생략해 곡 전체가 묻히지 않게 한다.
-            if (dur > cfMs * 2 && remaining in 1..cfMs) {
-                factor = minOf(factor, Crossfade.fadeOutFactor(remaining, cfMs))
+        // 블루투스 자동 이어 듣기: 0 볼륨에서 2.5초 페이드인
+        val arId = autoResumeFadeId
+        if (arId != null && arId == (queue.currentId ?: currentTrack?.id)) {
+            val elapsed = SystemClock.elapsedRealtime() - autoResumeFadeStartMs
+            val f = Crossfade.fadeInFactor(elapsed, AUTO_RESUME_FADE_MS)
+            factor = minOf(factor, f)
+            if (f >= 1f) {
+                autoResumeFadeId = null
+                autoResumeFadeStartMs = 0L
             }
+        } else if (arId != null) {
+            autoResumeFadeId = null
+            autoResumeFadeStartMs = 0L
         }
+        // 취침 타이머: 마지막 10초 동안 서서히 페이드아웃
+        val sleepFactor = sleepFadeFactor()
+        if (sleepFactor < 1f) factor = minOf(factor, sleepFactor)
         return factor
+    }
+
+    private fun sleepFadeFactor(): Float {
+        val c = controller ?: return 1f
+        return when (sleepTimerMode) {
+            SleepTimerMode.MINUTES -> {
+                if (!c.isPlaying) return 1f
+                val remaining = SleepTimer.remainingMs(sleepTimerEndAtMs, SystemClock.elapsedRealtime())
+                SleepTimer.fadeFactor(remaining)
+            }
+            SleepTimerMode.END_OF_TRACK -> {
+                if (!c.isPlaying) return 1f
+                val dur = if (c.duration > 0) c.duration else durationMs
+                val pos = c.currentPosition.coerceAtLeast(0L)
+                if (dur > 0) SleepTimer.fadeFactor((dur - pos).coerceAtLeast(0L)) else 1f
+            }
+            null -> 1f
+        }
     }
 
     private fun updateCrossfadeVolume() {
@@ -1496,6 +1953,8 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     private fun resetFadeVolume() {
         fadeInTrackId = null
         fadeInStartMs = 0L
+        autoResumeFadeId = null
+        autoResumeFadeStartMs = 0L
         val vol = baseVolume()
         lastCrossfadeVolume = vol
         PlaybackFxBridge.setVolume(vol)
@@ -1553,6 +2012,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             val playable = withContext(Dispatchers.IO) { resolveTrackUriIfNeeded(track) }
             if (entryGen != playbackEntryGeneration) return@launch
             if (playable !== track) rememberResolvedTrack(playable)
+            recordFolderPlayed(playable.folderPath)
             val artwork = withContext(Dispatchers.IO) { saf.readArtwork(playable.uri) }
             if (entryGen != playbackEntryGeneration) return@launch
             currentArtwork = artwork.bitmap?.asImageBitmap()
@@ -1683,6 +2143,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             return
         }
         if (c.isPlaying) {
+            saveLastPlayedNow()
             resetFadeVolume()
             c.pause()
         } else {
@@ -1737,6 +2198,11 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     /** 곡이 끝났을 때(자동 전환): 한 곡 반복/전체 반복/정지 정책을 큐에서 직접 처리한다. */
     private fun onTrackEnded() {
         if (queue.currentId == null) return
+        // 취침 타이머 "현재 곡 끝" 모드: 다음 곡으로 넘기지 않고 일시정지
+        if (sleepTimerMode == SleepTimerMode.END_OF_TRACK) {
+            finishSleepTimer()
+            return
+        }
         if (queue.repeatMode == RepeatMode.ONE) {
             startFadeInForCurrentTrack()
             playCurrentQueueEntry(0L)
@@ -1773,6 +2239,11 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     override fun onCleared() {
+        saveLastPlayedNow()
+        runCatching { bluetoothMonitor?.stop() }
+        bluetoothMonitor = null
+        if (LibraryBridge.provider != null) LibraryBridge.provider = null
+        if (PlaybackFxBridge.onEqStatus === eqStatusHandler) PlaybackFxBridge.onEqStatus = null
         mountRetryJob?.cancel()
         tagIndexJob?.cancel()
         artworkJob?.cancel()
@@ -1794,6 +2265,16 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         private const val KEY_LAST_SYNC_AT = "ssd_audio_last_sync_v1"
         private const val KEY_LIBRARY_UPDATED_AT = "ssd_audio_library_updated_v1"
         private const val KEY_LAST_INDEX_SAVE_AT = "ssd_audio_last_index_save_v1"
+        // v10
+        private const val KEY_EQ_ENABLED = "ssd_audio_eq_enabled_v1"
+        private const val KEY_EQ_PRESET = "ssd_audio_eq_preset_v1"
+        private const val KEY_EQ_CUSTOM_BANDS = "ssd_audio_eq_custom_bands_v1"
+        private const val KEY_BLUETOOTH_AUTO_RESUME = "ssd_audio_bluetooth_auto_resume_v1"
+        private const val KEY_FOLDER_PLAY_STATS = "ssd_audio_folder_play_stats_v1"
+        private const val KEY_LAST_TRACK_ID = "ssd_audio_last_track_id_v1"
+        private const val KEY_LAST_POSITION_MS = "ssd_audio_last_position_ms_v1"
+        private const val LAST_POSITION_SAVE_INTERVAL_MS = 2_000L
+        private const val AUTO_RESUME_FADE_MS = 2_500L
         private const val NORMALIZED_BASE_VOLUME = 0.90f
         private const val MSG_PLAYER_CONNECTING = "플레이어 연결 중입니다. 잠시 후 다시 시도해 주세요."
         private const val TAG_BATCH_SIZE = 20

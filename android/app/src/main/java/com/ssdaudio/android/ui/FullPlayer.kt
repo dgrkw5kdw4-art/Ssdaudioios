@@ -96,6 +96,8 @@ fun FullPlayerSheet(
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var showLyrics by remember { mutableStateOf(false) }
     var showSettings by remember { mutableStateOf(false) }
+    var showEq by remember { mutableStateOf(false) }
+    var showSleepTimer by remember { mutableStateOf(false) }
     val track = vm.currentTrack
 
     ModalBottomSheet(
@@ -440,6 +442,48 @@ fun FullPlayerSheet(
                 )
             }
 
+            // ── v10: 하이파이 EQ · 취침 타이머 바로 열기 ───────────────────
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                HifiMetalButton(
+                    onClick = { showEq = true },
+                    modifier = Modifier.weight(1f),
+                    height = 36.dp,
+                    horizontalPadding = 10.dp
+                ) {
+                    Text(
+                        text = if (vm.eqEnabled) "🎛 EQ · ${vm.currentEqPreset.label}" else "🎛 하이파이 EQ",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (vm.eqEnabled) GoldBright else HifiIvory,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                HifiMetalButton(
+                    onClick = { showSleepTimer = true },
+                    modifier = Modifier.weight(1f),
+                    height = 36.dp,
+                    horizontalPadding = 10.dp
+                ) {
+                    Text(
+                        text = if (vm.sleepTimerActive) {
+                            "🌙 ${com.ssdaudio.android.core.SleepTimer.formatCountdown(vm.sleepTimerRemainingMs)}"
+                        } else {
+                            "🌙 취침 타이머"
+                        },
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (vm.sleepTimerActive) GoldBright else HifiIvory,
+                        maxLines = 1
+                    )
+                }
+            }
+
             if (showLyrics) {
                 Spacer(Modifier.height(10.dp))
                 FullPlayerLyrics(vm = vm, track = track)
@@ -460,6 +504,13 @@ fun FullPlayerSheet(
                 )
             }
         }
+    }
+
+    if (showEq) {
+        EqDialog(vm = vm, onDismiss = { showEq = false })
+    }
+    if (showSleepTimer) {
+        SleepTimerDialog(vm = vm, onDismiss = { showSleepTimer = false })
     }
 }
 

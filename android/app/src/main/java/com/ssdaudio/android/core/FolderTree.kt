@@ -79,7 +79,7 @@ object FolderTree {
         val matches = ArrayList<TrackItem>(minOf(limit, 64))
         var truncated = false
         for (track in tracks) {
-            if (track.title.contains(query, ignoreCase = true)) {
+            if (KoreanChoseong.matches(query, track.title)) {
                 if (matches.size >= limit) {
                     truncated = true
                     break
@@ -121,8 +121,8 @@ object FolderTree {
         fun visit(list: List<FolderNode>) {
             for (node in list) {
                 if (out.size >= limit) return
-                if (node.name.contains(query, ignoreCase = true) ||
-                    node.path.contains(query, ignoreCase = true)
+                if (KoreanChoseong.matches(query, node.name) ||
+                    KoreanChoseong.matches(query, node.path)
                 ) {
                     out.add(node)
                     if (out.size >= limit) return

@@ -583,6 +583,9 @@ private fun FolderRoot(
             item(key = "ssd-summary") {
                 SsdSummaryBar(vm)
             }
+            item(key = "hidden-folder") {
+                HiddenFolderRecommendCard(vm = vm, onOpenFolder = onOpenFolder)
+            }
             item(key = "summary") {
                 LibraryStatsPlate(vm)
             }

@@ -104,6 +104,8 @@ fun AppRoot(vm: PlayerViewModel) {
     var playlistTargetTrack by remember { mutableStateOf<TrackItem?>(null) }
     var showSkippedFiles by remember { mutableStateOf(false) }
     var showDriveMode by remember { mutableStateOf(false) }
+    var showEq by remember { mutableStateOf(false) }
+    var showSleepTimer by remember { mutableStateOf(false) }
     // 불량 파일 공지 배너: 새 불량 건수가 생기면 다시 보인다.
     var dismissedNoticeCount by remember { mutableIntStateOf(-1) }
 
@@ -129,7 +131,9 @@ fun AppRoot(vm: PlayerViewModel) {
                         vm = vm,
                         onConnectFolder = { folderPicker.launch(null) },
                         onShowSkippedFiles = { showSkippedFiles = true },
-                        onOpenDriveMode = { showDriveMode = true }
+                        onOpenDriveMode = { showDriveMode = true },
+                        onOpenEq = { showEq = true },
+                        onOpenSleepTimer = { showSleepTimer = true }
                     )
                     ScanStatusBanner(vm)
                     HifiTabStrip(
@@ -181,6 +185,12 @@ fun AppRoot(vm: PlayerViewModel) {
 
     if (showSkippedFiles) {
         SkippedFilesSheet(vm = vm, onDismiss = { showSkippedFiles = false })
+    }
+    if (showEq) {
+        EqDialog(vm = vm, onDismiss = { showEq = false })
+    }
+    if (showSleepTimer) {
+        SleepTimerDialog(vm = vm, onDismiss = { showSleepTimer = false })
     }
 }
 
@@ -283,7 +293,9 @@ private fun TopStatusBar(
     vm: PlayerViewModel,
     onConnectFolder: () -> Unit,
     onShowSkippedFiles: () -> Unit,
-    onOpenDriveMode: () -> Unit
+    onOpenDriveMode: () -> Unit,
+    onOpenEq: () -> Unit,
+    onOpenSleepTimer: () -> Unit
 ) {
     val shortStatus = com.ssdaudio.android.core.ScanProgressFormat.headerStatus(
         rootName = vm.connectedRootName,
@@ -380,6 +392,48 @@ private fun TopStatusBar(
                         expanded = menuOpen,
                         onDismissRequest = { menuOpen = false }
                     ) {
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    if (vm.eqEnabled) "🎛 하이파이 EQ · 켜짐" else "🎛 하이파이 EQ · 꺼짐",
+                                    color = if (vm.eqEnabled) GoldBright else HifiIvory,
+                                    fontSize = 13.sp
+                                )
+                            },
+                            onClick = {
+                                menuOpen = false
+                                onOpenEq()
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = {
+                                val suffix = if (vm.sleepTimerActive) {
+                                    " · ${com.ssdaudio.android.core.SleepTimer.formatCountdown(vm.sleepTimerRemainingMs)}"
+                                } else ""
+                                Text(
+                                    "🌙 취침 타이머$suffix",
+                                    color = if (vm.sleepTimerActive) GoldBright else HifiIvory,
+                                    fontSize = 13.sp
+                                )
+                            },
+                            onClick = {
+                                menuOpen = false
+                                onOpenSleepTimer()
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    if (vm.bluetoothAutoResume) "🚗 블루투스 자동 이어 듣기 · 켜짐" else "🚗 블루투스 자동 이어 듣기 · 꺼짐",
+                                    color = if (vm.bluetoothAutoResume) GoldBright else HifiIvory,
+                                    fontSize = 13.sp
+                                )
+                            },
+                            onClick = {
+                                menuOpen = false
+                                vm.updateBluetoothAutoResume(!vm.bluetoothAutoResume)
+                            }
+                        )
                         DropdownMenuItem(
                             text = { Text("드라이브 모드", color = HifiIvory, fontSize = 13.sp) },
                             onClick = {

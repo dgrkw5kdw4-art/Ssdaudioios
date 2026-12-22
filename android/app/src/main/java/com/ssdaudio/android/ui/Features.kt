@@ -323,6 +323,32 @@ fun PlaybackSettingsSection(vm: PlayerViewModel, modifier: Modifier = Modifier) 
                 color = HifiMuted
             )
         }
+        Spacer(Modifier.height(8.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text(
+                    "블루투스 자동 이어 듣기",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = HifiIvory
+                )
+                Text(
+                    "차량·이어버드 연결 시 마지막 곡을 2.5초 페이드인으로 이어 재생",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = HifiMuted
+                )
+            }
+            Switch(
+                checked = vm.bluetoothAutoResume,
+                onCheckedChange = { vm.updateBluetoothAutoResume(it) },
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = GoldInk,
+                    checkedTrackColor = ChampagneGold,
+                    uncheckedThumbColor = HifiMuted,
+                    uncheckedTrackColor = HifiBorder,
+                    uncheckedBorderColor = HifiBorder
+                )
+            )
+        }
     }
 }
 
